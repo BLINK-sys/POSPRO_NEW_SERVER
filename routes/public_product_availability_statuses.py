@@ -13,12 +13,15 @@ def get_status_for_quantity(quantity):
         # Получаем активные статусы, отсортированные по порядку
         statuses = ProductAvailabilityStatus.query.filter_by(active=True).order_by(ProductAvailabilityStatus.order).all()
 
-        # Сначала проверяем статусы привязанные к поставщику товара
+        # Сначала проверяем статусы привязанные к поставщику товара.
+        # Отдаём to_public_dict() — без supplier_id/supplier_name статуса,
+        # чтобы связь «статус → поставщик» не утекала гостю через этот
+        # публичный эндпоинт (SEO-аудит 24.11).
         if supplier_id:
             for status in statuses:
                 if status.supplier_id == supplier_id and status.check_condition(quantity):
                     return jsonify({
-                        'status': status.to_dict(),
+                        'status': status.to_public_dict(),
                         'formula': status.get_formula_display()
                     })
 
@@ -26,7 +29,7 @@ def get_status_for_quantity(quantity):
         for status in statuses:
             if status.supplier_id is None and status.check_condition(quantity):
                 return jsonify({
-                    'status': status.to_dict(),
+                    'status': status.to_public_dict(),
                     'formula': status.get_formula_display()
                 })
 

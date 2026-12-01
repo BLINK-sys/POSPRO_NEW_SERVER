@@ -25,6 +25,7 @@ class ProductAvailabilityStatus(db.Model):
     supplier = db.relationship('Supplier', backref='availability_statuses', lazy=True)
 
     def to_dict(self):
+        """Полный dict — для админки (CRM, где редактируются статусы)."""
         return {
             'id': self.id,
             'status_name': self.status_name,
@@ -36,6 +37,24 @@ class ProductAvailabilityStatus(db.Model):
             'active': self.active,
             'supplier_id': self.supplier_id,
             'supplier_name': self.supplier.name if self.supplier else None,
+            'is_arrival_status': bool(self.is_arrival_status),
+            'arrival_days': self.arrival_days,
+        }
+
+    def to_public_dict(self):
+        """Публичный dict — без supplier_id/supplier_name. Используется в
+        payload товара, который может уйти гостю. Иначе `availability_status`
+        раскрывает связь «этот бейдж от такого-то поставщика» (SEO-утечка).
+        """
+        return {
+            'id': self.id,
+            'status_name': self.status_name,
+            'condition_operator': self.condition_operator,
+            'condition_value': self.condition_value,
+            'background_color': self.background_color,
+            'text_color': self.text_color,
+            'order': self.order,
+            'active': self.active,
             'is_arrival_status': bool(self.is_arrival_status),
             'arrival_days': self.arrival_days,
         }

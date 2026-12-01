@@ -44,7 +44,9 @@ def _is_system_user():
 
 def get_availability_status_for_quantity(quantity: int, statuses_cache=None, supplier_id=None):
     """Возвращает статус наличия на основе таблицы product_availability_statuses.
-    Сначала проверяет статусы привязанные к поставщику, потом глобальные (без поставщика)."""
+    Сначала проверяет статусы привязанные к поставщику, потом глобальные (без поставщика).
+    Возвращает ПУБЛИЧНЫЙ dict — без supplier_id/supplier_name статуса, иначе гость
+    через availability_status внутри товара узнал бы поставщика (SEO-утечка)."""
     statuses = statuses_cache
     if statuses is None:
         statuses = ProductAvailabilityStatus.query.filter_by(active=True).order_by(ProductAvailabilityStatus.order).all()
@@ -53,12 +55,12 @@ def get_availability_status_for_quantity(quantity: int, statuses_cache=None, sup
     if supplier_id:
         for status in statuses:
             if status.supplier_id == supplier_id and status.check_condition(quantity):
-                return status.to_dict()
+                return status.to_public_dict()
 
     # Затем проверяем глобальные статусы (без поставщика)
     for status in statuses:
         if status.supplier_id is None and status.check_condition(quantity):
-            return status.to_dict()
+            return status.to_public_dict()
 
     return None
 
