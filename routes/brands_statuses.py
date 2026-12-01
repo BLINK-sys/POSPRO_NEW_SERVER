@@ -4,6 +4,7 @@ from extensions import db
 from models.brand import Brand
 from models.product import Product
 from models.status import Status
+from utils.brand_name import normalize_brand_name
 import os
 from werkzeug.utils import secure_filename
 from sqlalchemy import func
@@ -56,8 +57,19 @@ def create_brand():
     data = request.json
     requested_image = data.get('image_url')
 
+    # Нормализуем имя по правилам SEO-аудита (КОБОР → Кобор, KAYMAN → Kayman,
+    # PSF 600 E → без изменений) и ищем существующий бренд по нормализованному
+    # имени (case-insensitive). Если найден — возвращаем его, чтобы воркеры
+    # BIO/Equip не плодили дубли при каждой синхронизации. См. utils/brand_name.
+    name = normalize_brand_name(data.get('name'))
+    if not name:
+        return jsonify({'error': 'name is required'}), 400
+    existing = Brand.query.filter(func.lower(Brand.name) == name.lower()).first()
+    if existing is not None:
+        return jsonify({'message': 'Brand already exists', 'id': existing.id})
+
     brand = Brand(
-        name=data['name'],
+        name=name,
         country=data.get('country', ''),
         description=data.get('description', ''),
         image_url=None,
@@ -88,11 +100,21 @@ def update_brand(brand_id):
     is_new = brand is None
     requested_image = data.get('image_url')
 
+    normalized_name = normalize_brand_name(data.get('name'))
+    if not normalized_name:
+        return jsonify({'error': 'name is required'}), 400
+
     if is_new:
         # Создание — сначала flush чтобы получить id (нужен для пути сохранения
         # картинки), затем — если картинка внешняя — скачиваем и обновляем url.
+        # На всякий случай проверяем дубль по нормализованному имени: PUT с
+        # новым id от клиента, который совпадает по имени с существующим,
+        # не должен плодить вторую запись.
+        existing = Brand.query.filter(func.lower(Brand.name) == normalized_name.lower()).first()
+        if existing is not None:
+            return jsonify({'message': 'Brand already exists', 'id': existing.id})
         brand = Brand(
-            name=data['name'],
+            name=normalized_name,
             country=data.get('country', ''),
             description=data.get('description', ''),
             image_url=None,
@@ -100,7 +122,7 @@ def update_brand(brand_id):
         db.session.add(brand)
         db.session.flush()
     else:
-        brand.name = data['name']
+        brand.name = normalized_name
         brand.country = data.get('country', '')
         brand.description = data.get('description', '')
 

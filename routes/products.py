@@ -8,6 +8,7 @@ from flask_jwt_extended import verify_jwt_in_request, get_jwt
 import logging
 from sqlalchemy.orm import joinedload
 from sqlalchemy import func
+from utils.brand_name import normalize_brand_name
 from extensions import db
 from models import ProductDocument, ProductCharacteristic
 from models.product import Product
@@ -476,13 +477,23 @@ def serialize_product(product, availability_status=None, product_images=None, su
     else:
         winning_warehouse = load_winning_warehouse_for_products([product.id]).get(product.id)
 
+    # Viewer-флаги: гостю/обычному клиенту не отдаём supplier/wholesale,
+    # оптовик видит wholesale_price, staff — всё. Централизовано в
+    # utils/public_viewer, чтобы нельзя было случайно утечь в новом роуте.
+    from utils.public_viewer import get_public_viewer_flags
+    can_see_supplier, can_see_wholesale = get_public_viewer_flags()
+
+    # winning_warehouse содержит имя склада/города поставщика («Equip Алматы»),
+    # поэтому его тоже скрываем от того, кому не положено видеть поставщика.
+    safe_winning_warehouse = winning_warehouse if can_see_supplier else None
+
     product_data = {
         'id': product.id,
         'name': product.name,
         'slug': product.slug,
         'article': product.article,
         'price': product.price,
-        'wholesale_price': product.wholesale_price,
+        'wholesale_price': product.wholesale_price if can_see_wholesale else None,
         'quantity': product.quantity,
         'status': status_value,
         'is_visible': product.is_visible,
@@ -490,11 +501,11 @@ def serialize_product(product, availability_status=None, product_images=None, su
         'country': product.country,
         'brand_id': product.brand_id,
         'brand_info': brand_info,
-        'supplier_id': product.supplier_id,
-        'supplier_name': supplier_info.get('name') if supplier_info else None,
-        'supplier': supplier_info,
-        'suppliers': suppliers_list,
-        'winning_warehouse': winning_warehouse,
+        'supplier_id': product.supplier_id if can_see_supplier else None,
+        'supplier_name': (supplier_info.get('name') if supplier_info else None) if can_see_supplier else None,
+        'supplier': supplier_info if can_see_supplier else None,
+        'suppliers': suppliers_list if can_see_supplier else [],
+        'winning_warehouse': safe_winning_warehouse,
         'description': product.description,
         'category_id': product.category_id,
         'category': product.category.name if product.category else None,
@@ -943,23 +954,28 @@ def get_product_by_slug(slug):
     suppliers_list = load_suppliers_for_products([product.id]).get(product.id, [])
     winning_warehouse = load_winning_warehouse_for_products([product.id]).get(product.id)
 
+    # Viewer-флаги — гостю/обычному клиенту не отдаём поставщика и закупочную
+    # цену. См. utils/public_viewer.
+    from utils.public_viewer import get_public_viewer_flags
+    can_see_supplier, can_see_wholesale = get_public_viewer_flags()
+
     result = {
         'id': product.id,
         'name': product.name,
         'slug': product.slug,
         'article': product.article,
         'price': product.price,
-        'wholesale_price': product.wholesale_price,
+        'wholesale_price': product.wholesale_price if can_see_wholesale else None,
         'quantity': product.quantity,
         'status': 'no' if product.status is None else str(product.status),
         'is_visible': product.is_visible,
         'country': product.country,
         'brand_id': product.brand_id,
         'brand_info': brand_info,  # Полная информация о бренде
-        'supplier_id': product.supplier_id,  # ID поставщика
-        'supplier': supplier_info,  # Полная информация о поставщике
-        'suppliers': suppliers_list,  # Все поставщики у которых товар на складах
-        'winning_warehouse': winning_warehouse,  # Склад с минимальной ценой и остатком
+        'supplier_id': product.supplier_id if can_see_supplier else None,  # ID поставщика
+        'supplier': supplier_info if can_see_supplier else None,  # Полная информация о поставщике
+        'suppliers': suppliers_list if can_see_supplier else [],  # Все поставщики у которых товар на складах
+        'winning_warehouse': winning_warehouse if can_see_supplier else None,  # Склад — тоже раскрывает поставщика
         'description': product.description,
         'category_id': product.category_id,
         'image': first_image.url if first_image else None,
@@ -1502,6 +1518,9 @@ def search_products():
         """Вычисляет статус наличия по количеству (in-memory, без HTTP)"""
         return get_availability_status_for_quantity(quantity, availability_statuses, supplier_id=supplier_id)
 
+    from utils.public_viewer import get_public_viewer_flags
+    can_see_supplier, can_see_wholesale = get_public_viewer_flags()
+
     result = []
     for p in products:
         first_image = product_images.get(p.id)
@@ -1535,15 +1554,15 @@ def search_products():
             'slug': p.slug,
             'article': p.article,
             'price': p.price,
-            'wholesale_price': p.wholesale_price,
+            'wholesale_price': p.wholesale_price if can_see_wholesale else None,
             'quantity': p.quantity,
             'status': status_dict,
             'is_visible': p.is_visible,
             'country': p.country,
             'brand_id': p.brand_id,
             'brand_info': brand_info,
-            'supplier_id': p.supplier_id,
-            'supplier_name': p.supplier.name if p.supplier else None,
+            'supplier_id': p.supplier_id if can_see_supplier else None,
+            'supplier_name': (p.supplier.name if p.supplier else None) if can_see_supplier else None,
             'description': p.description,
             'category_id': p.category_id,
             'category': category_info,
@@ -1569,6 +1588,8 @@ def get_products_by_brand(brand_name):
     """Получить товары по бренду"""
     try:
         show_hidden = _is_system_user()
+        from utils.public_viewer import get_public_viewer_flags
+        can_see_supplier, can_see_wholesale = get_public_viewer_flags()
         # Декодируем название бренда из URL
         import urllib.parse
         brand_name = urllib.parse.unquote(brand_name)
@@ -1581,7 +1602,11 @@ def get_products_by_brand(brand_name):
             brand_obj = Brand.query.get(brand_id)
         except ValueError:
             # Если не число, ищем по названию
-            brand_obj = Brand.query.filter_by(name=brand_name).first()
+            # URL может прийти с «старым» именем бренда (kayman/KAYMAN/Кобор…);
+            # ищем по нормализованной форме case-insensitive, чтобы после
+            # миграции /brand/kayman и /brand/Kayman вели в одно и то же.
+            _name_norm = normalize_brand_name(brand_name)
+            brand_obj = Brand.query.filter(func.lower(Brand.name) == _name_norm.lower()).first()
         
         if not brand_obj:
             return jsonify({
@@ -1643,7 +1668,7 @@ def get_products_by_brand(brand_name):
                 'slug': p.slug,
                 'article': p.article,
                 'price': p.price,
-                'wholesale_price': p.wholesale_price,
+                'wholesale_price': p.wholesale_price if can_see_wholesale else None,
                 'quantity': p.quantity,
                 'status': 'no' if p.status is None else str(p.status),
                 'is_visible': p.is_visible,
@@ -1651,8 +1676,8 @@ def get_products_by_brand(brand_name):
                 'brand_id': p.brand_id,
                 'brand_info': brand_info,  # Добавляем brand_info
                 'brand': brand_info,
-                'supplier_id': p.supplier_id,
-                'supplier_name': p.supplier.name if p.supplier else None,
+                'supplier_id': p.supplier_id if can_see_supplier else None,
+                'supplier_name': (p.supplier.name if p.supplier else None) if can_see_supplier else None,
                 'description': p.description,
                 'category_id': p.category_id,
                 'image': first_image.url if first_image else None
@@ -1676,6 +1701,8 @@ def get_products_by_brand_detailed(brand_name):
     """Получить товары по бренду с полной информацией (статус, бренд, категория)"""
     try:
         show_hidden = _is_system_user()
+        from utils.public_viewer import get_public_viewer_flags
+        can_see_supplier, can_see_wholesale = get_public_viewer_flags()
         # Декодируем название бренда из URL
         import urllib.parse
         brand_name = urllib.parse.unquote(brand_name)
@@ -1693,7 +1720,11 @@ def get_products_by_brand_detailed(brand_name):
             brand_obj = Brand.query.get(brand_id)
         except ValueError:
             # Если не число, ищем по названию
-            brand_obj = Brand.query.filter_by(name=brand_name).first()
+            # URL может прийти с «старым» именем бренда (kayman/KAYMAN/Кобор…);
+            # ищем по нормализованной форме case-insensitive, чтобы после
+            # миграции /brand/kayman и /brand/Kayman вели в одно и то же.
+            _name_norm = normalize_brand_name(brand_name)
+            brand_obj = Brand.query.filter(func.lower(Brand.name) == _name_norm.lower()).first()
         
         if not brand_obj:
             return jsonify({
@@ -1795,7 +1826,7 @@ def get_products_by_brand_detailed(brand_name):
                 'slug': p.slug,
                 'article': p.article,
                 'price': p.price,
-                'wholesale_price': p.wholesale_price,
+                'wholesale_price': p.wholesale_price if can_see_wholesale else None,
                 'quantity': p.quantity,
                 'is_visible': p.is_visible,
                 'description': p.description,
@@ -1805,12 +1836,12 @@ def get_products_by_brand_detailed(brand_name):
                 'brand_id': p.brand_id,
                 'brand_info': brand_info,
                 'brand': brand_info,
-                'supplier_id': p.supplier_id,
-                'supplier_name': p.supplier.name if p.supplier else None,
+                'supplier_id': p.supplier_id if can_see_supplier else None,
+                'supplier_name': (p.supplier.name if p.supplier else None) if can_see_supplier else None,
                 'category': category_info,
                 'availability_status': availability_status
             })
-        
+
         return jsonify({
             'brand': {
                 'id': brand_obj.id,
@@ -1847,7 +1878,11 @@ def get_categories_by_brand(brand_name):
             brand_id = int(brand_name)
             brand_obj = Brand.query.get(brand_id)
         except ValueError:
-            brand_obj = Brand.query.filter_by(name=brand_name).first()
+            # URL может прийти с «старым» именем бренда (kayman/KAYMAN/Кобор…);
+            # ищем по нормализованной форме case-insensitive, чтобы после
+            # миграции /brand/kayman и /brand/Kayman вели в одно и то же.
+            _name_norm = normalize_brand_name(brand_name)
+            brand_obj = Brand.query.filter(func.lower(Brand.name) == _name_norm.lower()).first()
         
         if not brand_obj:
             return jsonify({'categories': []})
@@ -1913,6 +1948,8 @@ def get_products_by_brand_and_category(brand_name):
     """Получить товары по бренду с фильтрацией по категории"""
     try:
         show_hidden = _is_system_user()
+        from utils.public_viewer import get_public_viewer_flags
+        can_see_supplier, can_see_wholesale = get_public_viewer_flags()
         # Декодируем название бренда из URL
         import urllib.parse
         brand_name = urllib.parse.unquote(brand_name)
@@ -1923,7 +1960,11 @@ def get_products_by_brand_and_category(brand_name):
             brand_id = int(brand_name)
             brand_obj = Brand.query.get(brand_id)
         except ValueError:
-            brand_obj = Brand.query.filter_by(name=brand_name).first()
+            # URL может прийти с «старым» именем бренда (kayman/KAYMAN/Кобор…);
+            # ищем по нормализованной форме case-insensitive, чтобы после
+            # миграции /brand/kayman и /brand/Kayman вели в одно и то же.
+            _name_norm = normalize_brand_name(brand_name)
+            brand_obj = Brand.query.filter(func.lower(Brand.name) == _name_norm.lower()).first()
         
         if not brand_obj:
             return jsonify({
@@ -2029,15 +2070,15 @@ def get_products_by_brand_and_category(brand_name):
                 'slug': p.slug,
                 'article': p.article,
                 'price': p.price,
-                'wholesale_price': p.wholesale_price,
+                'wholesale_price': p.wholesale_price if can_see_wholesale else None,
                 'quantity': p.quantity,
                 'status': status_info,
                 'is_visible': p.is_visible,
                 'country': p.country,
                 'brand_id': p.brand_id,
                 'brand_info': brand_info,
-                'supplier_id': p.supplier_id,
-                'supplier_name': p.supplier.name if p.supplier else None,
+                'supplier_id': p.supplier_id if can_see_supplier else None,
+                'supplier_name': (p.supplier.name if p.supplier else None) if can_see_supplier else None,
                 'description': p.description,
                 'category_id': p.category_id,
                 'image': first_image.url if first_image else None,

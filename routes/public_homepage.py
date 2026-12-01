@@ -16,6 +16,10 @@ from models.homepage_block import HomepageBlock
 from models.small_banner_card import SmallBanner
 from models.header_settings import HeaderMenuItem, HeaderMenuItemProduct
 from models.section_card import SectionCard
+from models.product_availability_status import ProductAvailabilityStatus
+from routes.products import get_availability_status_for_quantity
+from utils.public_viewer import get_public_viewer_flags
+from utils.brand_name import normalize_brand_name
 
 public_homepage_bp = Blueprint('public_homepage', __name__)
 
@@ -28,6 +32,29 @@ def _is_system_user():
         return claims.get('role') in ('admin', 'system')
     except Exception:
         return False
+
+
+# Публичный helper флагов видимости живёт в utils/public_viewer.py — одна
+# точка проверки на весь бэк.
+_public_product_visibility = get_public_viewer_flags
+
+
+def _public_product_role_fields(p, can_see_supplier, can_see_wholesale, availability_statuses):
+    """Поля товара, зависящие от роли viewer-а: supplier/wholesale_price/availability_status.
+
+    availability_status считаем ВСЕГДА и кладём в payload готовым (dict), чтобы
+    фронту не пришлось делать N+1 запросов на /check/{qty}?supplier_id=X;
+    ровно это — причина, по которой supplier_id раньше утекал гостю.
+    """
+    status = get_availability_status_for_quantity(
+        p.quantity or 0, availability_statuses, supplier_id=p.supplier_id
+    )
+    return {
+        'supplier_id': p.supplier_id if can_see_supplier else None,
+        'supplier_name': (p.supplier.name if p.supplier else None) if can_see_supplier else None,
+        'wholesale_price': p.wholesale_price if can_see_wholesale else None,
+        'availability_status': status,
+    }
 
 
 @public_homepage_bp.route('/public', methods=['GET'])
@@ -58,6 +85,9 @@ def get_sitemap_slugs():
 
 @public_homepage_bp.route('/public/homepage', methods=['GET'])
 def get_homepage_data():
+    can_see_supplier, can_see_wholesale = _public_product_visibility()
+    availability_statuses = ProductAvailabilityStatus.query.filter_by(active=True).order_by(ProductAvailabilityStatus.order).all()
+
     banners = Banner.query.filter_by(active=True).order_by(Banner.order).all()
     banners_data = [{
         'id': b.id,
@@ -254,7 +284,6 @@ def get_homepage_data():
                         'name': pr.name,
                         'slug': pr.slug,
                         'price': pr.price,
-                        'wholesale_price': pr.wholesale_price,  # Оптовая цена для админов и оптовиков
                         'category_id': pr.category_id,
                         'category': category_data,
                         'status': status_data,
@@ -262,9 +291,8 @@ def get_homepage_data():
                         'brand_info': brand_data,  # Используем brand_info вместо brand
                         'brand': brand_data,  # Для обратной совместимости
                         'quantity': pr.quantity,
-                        'supplier_id': pr.supplier_id,
-                        'supplier_name': pr.supplier.name if pr.supplier else None,
-                        'image_url': first_image.url if first_image else None
+                        'image_url': first_image.url if first_image else None,
+                        **_public_product_role_fields(pr, can_see_supplier, can_see_wholesale, availability_statuses),
                     })
             elif block.type in ['section_card', 'section_cards']:
                 sc = section_cards_all.get(item.item_id)
@@ -452,6 +480,8 @@ def get_section_card_page(slug: str):
     страница категории.
     """
     show_hidden = _is_system_user()
+    can_see_supplier, can_see_wholesale = _public_product_visibility()
+    availability_statuses = ProductAvailabilityStatus.query.filter_by(active=True).order_by(ProductAvailabilityStatus.order).all()
     card = SectionCard.query.filter_by(slug=slug, active=True).first()
     if card is None:
         from flask import abort
@@ -496,7 +526,10 @@ def get_section_card_page(slug: str):
     if search_query:
         query = query.filter(Product.name.ilike(f'%{search_query}%'))
     if brand_filter and brand_filter != 'all':
-        brand_obj = Brand.query.filter_by(name=brand_filter).first()
+        # Нормализуем входящее имя бренда (?brand=KAYMAN → Kayman) и
+        # ищем case-insensitive, чтобы фильтр работал независимо от регистра.
+        _brand_norm = normalize_brand_name(brand_filter)
+        brand_obj = Brand.query.filter(func.lower(Brand.name) == _brand_norm.lower()).first()
         if brand_obj:
             query = query.filter(Product.brand_id == brand_obj.id)
 
@@ -579,14 +612,11 @@ def get_section_card_page(slug: str):
             'name': p.name,
             'slug': p.slug,
             'price': p.price,
-            'wholesale_price': p.wholesale_price,
             'status': status_data,
             'brand_id': p.brand_id,
             'brand_info': brand_data,
             'brand': brand_data,
             'quantity': p.quantity,
-            'supplier_id': p.supplier_id,
-            'supplier_name': p.supplier.name if p.supplier else None,
             'image_url': first_image.url if first_image else None,
             'category_id': p.category_id,
             'category': {
@@ -594,6 +624,7 @@ def get_section_card_page(slug: str):
                 'name': p.category.name,
                 'slug': p.category.slug,
             } if p.category else None,
+            **_public_product_role_fields(p, can_see_supplier, can_see_wholesale, availability_statuses),
         })
 
     # Корневые (напрямую привязанные) категории — вернём как дети раздела,
@@ -641,6 +672,8 @@ def _render_custom_section_response(custom: HeaderMenuItem, show_hidden: bool):
     только те, что курировал админ (через HeaderMenuItemProduct), с
     учётом их order и is_visible.
     """
+    can_see_supplier, can_see_wholesale = _public_product_visibility()
+    availability_statuses = ProductAvailabilityStatus.query.filter_by(active=True).order_by(ProductAvailabilityStatus.order).all()
     page = request.args.get('page', default=1, type=int) or 1
     per_page = request.args.get('per_page', default=20, type=int) or 20
     per_page = max(1, min(per_page, 100))
@@ -664,7 +697,10 @@ def _render_custom_section_response(custom: HeaderMenuItem, show_hidden: bool):
     if search_query:
         query = query.filter(Product.name.ilike(f'%{search_query}%'))
     if brand_filter and brand_filter != 'all':
-        brand_obj = Brand.query.filter_by(name=brand_filter).first()
+        # Нормализуем входящее имя бренда (?brand=KAYMAN → Kayman) и
+        # ищем case-insensitive, чтобы фильтр работал независимо от регистра.
+        _brand_norm = normalize_brand_name(brand_filter)
+        brand_obj = Brand.query.filter(func.lower(Brand.name) == _brand_norm.lower()).first()
         if brand_obj:
             query = query.filter(Product.brand_id == brand_obj.id)
 
@@ -750,20 +786,18 @@ def _render_custom_section_response(custom: HeaderMenuItem, show_hidden: bool):
             'name': p.name,
             'slug': p.slug,
             'price': p.price,
-            'wholesale_price': p.wholesale_price,
             'status': status_data,
             'brand_id': p.brand_id,
             'brand_info': brand_data,
             'brand': brand_data,
             'quantity': p.quantity,
-            'supplier_id': p.supplier_id,
-            'supplier_name': p.supplier.name if p.supplier else None,
             'image_url': first_image.url if first_image else None,
             # Категория товара — для compare-context (сравнение только
             # внутри одной категории). В кастомном разделе товары могут
             # быть из разных категорий — отдаём оригинальный category_id
             # каждого товара, чтобы cross-category защита работала.
             'category_id': p.category_id,
+            **_public_product_role_fields(p, can_see_supplier, can_see_wholesale, availability_statuses),
         })
 
     return jsonify({
@@ -792,6 +826,8 @@ def _render_custom_section_response(custom: HeaderMenuItem, show_hidden: bool):
 @public_homepage_bp.route('/public/category/<string:slug>', methods=['GET'])
 def get_category_with_children_and_products(slug):
     show_hidden = _is_system_user()
+    can_see_supplier, can_see_wholesale = _public_product_visibility()
+    availability_statuses = ProductAvailabilityStatus.query.filter_by(active=True).order_by(ProductAvailabilityStatus.order).all()
     category = Category.query.filter_by(slug=slug).first()
     # Fallback: если категории с таким slug нет — ищем custom-раздел
     # шапки (admin → Шапка → Разделы категорий → «Свой раздел»). Для
@@ -844,7 +880,10 @@ def get_category_with_children_and_products(slug):
     # Применяем фильтр по бренду
     if brand_filter and brand_filter != 'all':
         # Пытаемся найти бренд по имени
-        brand_obj = Brand.query.filter_by(name=brand_filter).first()
+        # Нормализуем входящее имя бренда (?brand=KAYMAN → Kayman) и
+        # ищем case-insensitive, чтобы фильтр работал независимо от регистра.
+        _brand_norm = normalize_brand_name(brand_filter)
+        brand_obj = Brand.query.filter(func.lower(Brand.name) == _brand_norm.lower()).first()
         if brand_obj:
             query = query.filter(Product.brand_id == brand_obj.id)
     
@@ -942,14 +981,11 @@ def get_category_with_children_and_products(slug):
             'name': p.name,
             'slug': p.slug,
             'price': p.price,
-            'wholesale_price': p.wholesale_price,  # Оптовая цена для админов и оптовиков
             'status': status_data,
             'brand_id': p.brand_id,
             'brand_info': brand_data,  # Используем brand_info вместо brand
             'brand': brand_data,  # Для обратной совместимости
             'quantity': p.quantity,
-            'supplier_id': p.supplier_id,
-            'supplier_name': p.supplier.name if p.supplier else None,
             'image_url': first_image.url if first_image else None,
             # Категория товара — для сравнения (compare-context на фронте
             # проверяет одну ли категорию у выбранных). Без этих полей
@@ -960,6 +996,7 @@ def get_category_with_children_and_products(slug):
                 'name': category.name,
                 'slug': category.slug,
             },
+            **_public_product_role_fields(p, can_see_supplier, can_see_wholesale, availability_statuses),
         })
 
     # ✅ ОПТИМИЗАЦИЯ: Возвращаем все уникальные бренды категории (не только со страницы)
