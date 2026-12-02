@@ -872,6 +872,13 @@ def get_product_by_slug(slug):
         joinedload(Product.supplier)
     ).filter_by(slug=slug).first_or_404()
 
+    # Скрытый товар гостю/клиенту не отдаём (по ссылке middleware Next
+    # уводит на категорию 301/302 — services/redirects). Сотрудник видит.
+    if not product.is_visible:
+        from utils.public_viewer import get_public_viewer_flags
+        if not get_public_viewer_flags()[0]:
+            return jsonify({'error': 'Товар не найден'}), 404
+
     first_image = ProductMedia.query.filter_by(product_id=product.id, media_type='image') \
         .order_by(ProductMedia.order).first()
 

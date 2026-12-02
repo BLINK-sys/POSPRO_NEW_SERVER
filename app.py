@@ -7,6 +7,7 @@ from routes.banners import banners_bp
 from routes.benefits import benefits_bp
 from routes.categories import categories_bp
 from routes.category_aliases import category_aliases_bp
+from routes.redirects import public_redirects_bp, admin_redirects_bp
 from routes.clients_routes import clients_bp
 from routes.footer_settings import footer_settings_bp
 from routes.homepage_block_titles import homepage_block_titles_bp
@@ -193,6 +194,9 @@ def create_app():
     app.register_blueprint(integrations_bp, url_prefix='/api/admin/integrations')
     # Blueprint содержит роуты и /category-aliases/* и /categories/merge, find-similar
     app.register_blueprint(category_aliases_bp, url_prefix='/api/admin')
+    # 🔹 Редиректы 301/302: таблица url_redirect + вычисляемые (services/redirects)
+    app.register_blueprint(admin_redirects_bp, url_prefix='/api/admin')  # /api/admin/redirects*
+    app.register_blueprint(public_redirects_bp, url_prefix='/api')  # /api/public/redirect-map, redirect-hits
     app.register_blueprint(collector_bp, url_prefix='/api/admin/collector')
 
     # 🔹 Видимость каталогов (публичный + админский под /api)

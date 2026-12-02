@@ -244,6 +244,15 @@ def delete_category(category_id):
         
         collect_children_recursive(category_id)
         
+        # Шаг 1.5: адреса удаляемых категорий → 301 на родителя (или главную)
+        from services.redirects import category_path, redirect_categories
+        from services.visibility import current_staff_user_id
+        deleted_slugs = [sl for (sl,) in db.session.query(Category.slug).filter(
+            Category.id.in_(categories_to_delete)).all()]
+        parent_cat = Category.query.get(category.parent_id) if category.parent_id else None
+        redirect_categories(deleted_slugs, category_path(parent_cat.slug) if parent_cat else '/',
+                            'category_delete', current_staff_user_id())
+
         # Шаг 2: Обрабатываем товары - устанавливаем category_id в NULL для всех товаров
         # в удаляемых категориях (включая родительскую и все дочерние)
         products_count = 0

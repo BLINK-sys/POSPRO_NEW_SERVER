@@ -83,6 +83,17 @@ def get_sitemap_slugs():
         Category.query.with_entities(Category.id, Category.slug).all()
         if cid not in hidden_cats
     ]
+    # Адреса, с которых стоит явный редирект (url_redirect), в sitemap не нужны
+    from models.url_redirect import UrlRedirect
+    # (редирект удалённой/слитой категории не считается, если её создали
+    # заново — так же, как в services/redirects)
+    redirected = {src for (src,) in db.session.query(UrlRedirect.source).filter(
+        UrlRedirect.source.like('/product/%')
+        | (UrlRedirect.source.like('/category/%')
+           & UrlRedirect.reason.notin_(('category_delete', 'category_merge')))).all()}
+    if redirected:
+        product_slugs = [s for s in product_slugs if f'/product/{s}/' not in redirected]
+        category_slugs = [s for s in category_slugs if f'/category/{s}/' not in redirected]
     return jsonify({
         "products": product_slugs,
         "categories": category_slugs,

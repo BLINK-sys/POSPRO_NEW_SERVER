@@ -241,6 +241,11 @@ def _merge_categories_impl(source_id, target_id):
             {'t': target_id, 's': source_id},
         )
 
+    # Старый адрес слитой категории → 301 на target (services/redirects)
+    from services.redirects import category_path, redirect_categories
+    from services.visibility import current_staff_user_id
+    redirect_categories([src.slug], category_path(tgt.slug), 'category_merge', current_staff_user_id())
+
     db.session.delete(src)
     return {'products_moved': products_moved, 'aliases_relinked': aliases_relinked}
 
@@ -485,6 +490,11 @@ def merge_new_category_into(category_id):
             db.session.execute(text('DELETE FROM search_page_categories WHERE category_id = ANY(:ids)'),
                                {'ids': subtree})
             db.session.flush()
+            # Адреса всей ветки → 301 на target
+            from services.redirects import category_path, redirect_categories
+            from services.visibility import current_staff_user_id
+            branch_slugs = [sl for (sl,) in db.session.query(Category.slug).filter(Category.id.in_(subtree)).all()]
+            redirect_categories(branch_slugs, category_path(tgt.slug), 'category_merge', current_staff_user_id())
             # Удаляем ветку снизу вверх: сначала отвязываем родителей
             db.session.execute(text('UPDATE category SET parent_id = NULL WHERE id = ANY(:ids)'),
                                {'ids': subtree})
