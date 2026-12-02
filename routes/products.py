@@ -526,8 +526,9 @@ def serialize_product(product, availability_status=None, product_images=None, su
     if can_see_supplier:
         # Сотрудникам — почему товар скрыт и кем (бейджик «СКРЫТ» / фильтр
         # «Скрыт работником» в админке).
-        from services.visibility import visibility_info
-        product_data.update(visibility_info(product))
+        # В списках — кэш скрытых категорий (без запроса на каждый товар).
+        from services.visibility import visibility_info, hidden_category_ids
+        product_data.update(visibility_info(product, hidden_category_ids()))
 
     return product_data
 

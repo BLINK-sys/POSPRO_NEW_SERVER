@@ -101,12 +101,38 @@ def descendant_ids(root_id: int) -> list[int]:
 
 # ── товары ──────────────────────────────────────────────────────────────
 
+def category_hidden_fresh(category_id: Optional[int]) -> bool:
+    """Скрыта ли категория (сама или предок) — свежим запросом в текущей
+    транзакции. Для ЗАПИСИ товара кэш нельзя: он у каждого процесса
+    gunicorn свой (30 сек), а синхронизация шлёт товары параллельно —
+    товар в только что созданной скрытой категории стал бы видимым."""
+    if not category_id:
+        return False
+    row = db.session.execute(db.text("""
+        WITH RECURSIVE up AS (
+            SELECT id, parent_id, show_in_menu, 0 AS depth FROM category WHERE id = :cid
+            UNION ALL
+            SELECT c.id, c.parent_id, c.show_in_menu, up.depth + 1
+            FROM category c JOIN up ON c.id = up.parent_id
+            WHERE up.depth < 64
+        )
+        SELECT COALESCE(bool_or(NOT show_in_menu), FALSE) FROM up
+    """), {'cid': int(category_id)}).first()
+    return bool(row[0]) if row else False
+
+
+def _category_hidden(product: Product, hidden_cats: Optional[frozenset]) -> bool:
+    if not product.category_id:
+        return False
+    if hidden_cats is None:
+        return category_hidden_fresh(product.category_id)
+    return product.category_id in hidden_cats
+
+
 def derive_visible(product: Product, hidden_cats: Optional[frozenset] = None) -> bool:
     if product.hidden_manually:
         return False
-    if hidden_cats is None:
-        hidden_cats = hidden_category_ids()
-    if product.category_id and product.category_id in hidden_cats:
+    if _category_hidden(product, hidden_cats):
         return False
     return bool(product.auto_visible if product.auto_visible is not None else True)
 
@@ -115,9 +141,7 @@ def visibility_reason(product: Product, hidden_cats: Optional[frozenset] = None)
     """Почему товар скрыт: 'manual' | 'category' | 'suppliers' | None (виден)."""
     if product.hidden_manually:
         return 'manual'
-    if hidden_cats is None:
-        hidden_cats = hidden_category_ids()
-    if product.category_id and product.category_id in hidden_cats:
+    if _category_hidden(product, hidden_cats):
         return 'category'
     if product.auto_visible is False:
         return 'suppliers'
@@ -179,7 +203,7 @@ def recompute_auto_from_suppliers(product_ids: Iterable[int]) -> None:
         ) s
         WHERE p.id = s.product_id
     """), {'ids': ids})
-    hidden = list(hidden_category_ids())
+    hidden = list(hidden_category_ids(force=True))
     db.session.execute(db.text("""
         UPDATE product SET is_visible = (
             NOT hidden_manually
