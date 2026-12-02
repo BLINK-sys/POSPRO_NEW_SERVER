@@ -61,6 +61,7 @@ def get_categories():
         'parent_id': c.parent_id,
         'order': c.order,
         'show_in_menu': c.show_in_menu,
+        'is_new': bool(c.is_new),
         'products_count': counts.get(c.id, 0),
     } for c in categories])
 
@@ -194,21 +195,32 @@ def update_category(category_id):
                 remove_local_upload(old_url)
             category.image_url = new_url
 
+    old_parent_id = category.parent_id
     category.parent_id = data.get('parent_id')
-    
+
+    from services.visibility import (
+        descendant_ids, invalidate_category_cache, recompute_products_sql,
+    )
+    subtree = None
     if 'show_in_menu' in data:
         new_show_in_menu = bool(data['show_in_menu'])
+        changed = new_show_in_menu != bool(category.show_in_menu)
         category.show_in_menu = new_show_in_menu
-        
-        # Если категория отключается, отключаем все дочерние категории рекурсивно
-        if not new_show_in_menu:
-            def disable_children(parent_id):
-                children = Category.query.filter_by(parent_id=parent_id).all()
-                for child in children:
-                    child.show_in_menu = False
-                    disable_children(child.id)
-            disable_children(category_id)
-    
+        # Выключатель рекурсивный в обе стороны: подкатегории следуют за
+        # родителем, товары скрываются/возвращаются пересчётом видимости
+        # (их собственные флаги не трогаем — включение вернёт как было).
+        if changed:
+            subtree = descendant_ids(category_id)
+            Category.query.filter(Category.id.in_(subtree)).update(
+                {Category.show_in_menu: new_show_in_menu}, synchronize_session=False)
+    if 'is_new' in data:
+        category.is_new = bool(data['is_new'])
+
+    db.session.flush()
+    invalidate_category_cache()
+    if subtree is not None or old_parent_id != category.parent_id:
+        # Сменился выключатель или родитель (могла попасть под скрытую ветку)
+        recompute_products_sql(subtree or descendant_ids(category_id))
     db.session.commit()
     return jsonify(category.to_dict())
 
@@ -235,8 +247,11 @@ def delete_category(category_id):
         # Шаг 2: Обрабатываем товары - устанавливаем category_id в NULL для всех товаров
         # в удаляемых категориях (включая родительскую и все дочерние)
         products_count = 0
+        moved_product_ids = []
         if categories_to_delete:
-            products_count = Product.query.filter(Product.category_id.in_(categories_to_delete)).count()
+            moved_product_ids = [pid for (pid,) in db.session.query(Product.id).filter(
+                Product.category_id.in_(categories_to_delete)).all()]
+            products_count = len(moved_product_ids)
             if products_count > 0:
                 # Устанавливаем category_id в NULL для всех товаров
                 Product.query.filter(Product.category_id.in_(categories_to_delete)).update(
@@ -278,7 +293,14 @@ def delete_category(category_id):
         )
         # Удаляем саму категорию
         Category.query.filter(Category.id == category_id).delete(synchronize_session=False)
-        
+        db.session.flush()
+
+        # Товары остались без категории — пересчитать видимость (могли быть
+        # скрыты только из-за выключенной категории).
+        from services.visibility import invalidate_category_cache, recompute_products_by_ids
+        invalidate_category_cache()
+        recompute_products_by_ids(moved_product_ids)
+
         # Коммитим все изменения
         db.session.commit()
         

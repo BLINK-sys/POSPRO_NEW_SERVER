@@ -20,6 +20,7 @@ from .product_view import ProductView
 from .currency import Currency
 from .warehouse import Warehouse, WarehouseVariable, WarehouseFormula
 from .product_warehouse_cost import ProductWarehouseCost
+from .product_supplier_status import ProductSupplierStatus
 from .help_article import HelpArticle, HelpArticleMedia
 from .driver import Driver
 from .ai_logs import AIImportLog, AIChatSession, AIChatMessage

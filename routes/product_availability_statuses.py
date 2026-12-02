@@ -26,6 +26,48 @@ def get_product_availability_statuses():
         return jsonify({'error': f'Ошибка получения статусов: {str(e)}'}), 500
 
 
+def _parse_warehouse(data, supplier_id):
+    """warehouse_id из payload: склад должен принадлежать поставщику статуса.
+    Возвращает (warehouse_id|None, error|None)."""
+    raw = data.get('warehouse_id')
+    if raw in (None, '', 'all', 0, '0'):
+        return None, None
+    try:
+        wid = int(raw)
+    except (TypeError, ValueError):
+        return None, 'Некорректный склад'
+    from models.warehouse import Warehouse
+    w = Warehouse.query.get(wid)
+    if w is None:
+        return None, 'Склад не найден'
+    if not supplier_id:
+        return None, 'Сначала выберите поставщика склада'
+    if w.supplier_id != supplier_id:
+        return None, 'Склад не принадлежит выбранному поставщику'
+    return wid, None
+
+
+def _parse_delivery_format(data, current='range'):
+    fmt = data.get('delivery_format', current) or 'range'
+    if fmt not in ('range', 'date'):
+        return None, 'Формат срока: range или date'
+    return fmt, None
+
+
+def _require_transit(data):
+    """При включённом «Поступлении» транзит обязателен."""
+    ad_raw = data.get('arrival_days')
+    if ad_raw is None or ad_raw == '':
+        return None, 'Укажите транзит — через сколько дней товар доезжает к нам'
+    try:
+        ad = int(ad_raw)
+    except (ValueError, TypeError):
+        return None, 'Транзит должен быть числом дней'
+    if ad < 0:
+        return None, 'Транзит не может быть отрицательным'
+    return ad, None
+
+
 # 🔹 Создать новый статус наличия
 @product_availability_statuses_bp.route('/product-availability-statuses', methods=['POST'])
 @jwt_required()
@@ -80,13 +122,15 @@ def create_product_availability_status():
         is_arrival_status = bool(data.get('is_arrival_status', False))
         arrival_days = None
         if is_arrival_status:
-            try:
-                ad_raw = data.get('arrival_days')
-                arrival_days = int(ad_raw) if ad_raw is not None and ad_raw != '' else 0
-                if arrival_days < 0:
-                    return jsonify({'error': 'Дней до поступления не может быть отрицательным'}), 400
-            except (ValueError, TypeError):
-                return jsonify({'error': 'Дней до поступления должно быть числом'}), 400
+            arrival_days, err = _require_transit(data)
+            if err:
+                return jsonify({'error': err}), 400
+        warehouse_id, err = _parse_warehouse(data, supplier_id)
+        if err:
+            return jsonify({'error': err}), 400
+        delivery_format, err = _parse_delivery_format(data)
+        if err:
+            return jsonify({'error': err}), 400
 
         new_status = ProductAvailabilityStatus(
             status_name=data['status_name'],
@@ -97,6 +141,8 @@ def create_product_availability_status():
             order=max_order + 1,
             active=data.get('active', True),
             supplier_id=supplier_id,
+            warehouse_id=warehouse_id,
+            delivery_format=delivery_format,
             is_arrival_status=is_arrival_status,
             arrival_days=arrival_days,
         )
@@ -172,18 +218,23 @@ def update_product_availability_status(status_id):
             status.is_arrival_status = bool(data['is_arrival_status'])
             if not status.is_arrival_status:
                 status.arrival_days = None
-        if 'arrival_days' in data and status.is_arrival_status:
-            ad_raw = data.get('arrival_days')
-            if ad_raw is None or ad_raw == '':
-                status.arrival_days = 0
-            else:
-                try:
-                    ad = int(ad_raw)
-                    if ad < 0:
-                        return jsonify({'error': 'Дней до поступления не может быть отрицательным'}), 400
-                    status.arrival_days = ad
-                except (ValueError, TypeError):
-                    return jsonify({'error': 'Дней до поступления должно быть числом'}), 400
+        if status.is_arrival_status and ('arrival_days' in data or 'is_arrival_status' in data):
+            # Транзит обязателен при включённом «Поступлении»
+            ad, err = _require_transit(data if 'arrival_days' in data else {'arrival_days': status.arrival_days})
+            if err:
+                return jsonify({'error': err}), 400
+            status.arrival_days = ad
+        if 'warehouse_id' in data or 'supplier_id' in data:
+            wid, err = _parse_warehouse(
+                {'warehouse_id': data.get('warehouse_id', status.warehouse_id)}, status.supplier_id)
+            if err:
+                return jsonify({'error': err}), 400
+            status.warehouse_id = wid
+        if 'delivery_format' in data:
+            fmt, err = _parse_delivery_format(data, status.delivery_format)
+            if err:
+                return jsonify({'error': err}), 400
+            status.delivery_format = fmt
 
         db.session.commit()
         

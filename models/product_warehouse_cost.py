@@ -21,6 +21,10 @@ class ProductWarehouseCost(db.Model):
     # Например «отгрузка только под заказ», «цена держится до 30.07» и т.п.
     # Редактируется через модалку «Примечание» в форме товара.
     note = db.Column(db.Text, nullable=True)
+    # Срок поставщика для «под заказ» (заполняют воркеры): дни до отгрузки
+    # (Equip delivery_time, BIO deliveryTime) и дата прихода партии (BIO receiptDate).
+    lead_days = db.Column(db.Integer, nullable=True)
+    receipt_date = db.Column(db.Date, nullable=True)
     created_at = db.Column(db.DateTime, default=datetime.now)
     updated_at = db.Column(db.DateTime, default=datetime.now, onupdate=datetime.now)
 
@@ -45,6 +49,8 @@ class ProductWarehouseCost(db.Model):
             'calculated_cost_no_margin': self.calculated_cost_no_margin,
             'calculated_at': self.calculated_at.isoformat() if self.calculated_at else None,
             'note': self.note,
+            'lead_days': self.lead_days,
+            'receipt_date': self.receipt_date.isoformat() if self.receipt_date else None,
             'created_at': self.created_at.isoformat() if self.created_at else None,
             'updated_at': self.updated_at.isoformat() if self.updated_at else None
         }

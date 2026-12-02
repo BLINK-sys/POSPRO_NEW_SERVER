@@ -129,14 +129,24 @@ def _create_category(parent_id: Optional[int], normalized_name: str) -> Category
     """
     slug_base = _slug_for_category(normalized_name)
     slug = _ensure_unique_slug(slug_base)
+    # Новая категория от синхронизации создаётся СКРЫТОЙ и с меткой is_new:
+    # висит в табе «Новые категории», пока менеджер не сольёт её в
+    # существующую или не примет. Товары в ней тоже скрыты (через
+    # services/visibility — категория выключена).
     cat = Category(
         name=normalized_name,
         slug=slug,
         parent_id=parent_id,
-        show_in_menu=True,
+        show_in_menu=False,
+        is_new=True,
     )
     db.session.add(cat)
     db.session.flush()
+    try:
+        from services.visibility import invalidate_category_cache
+        invalidate_category_cache()
+    except Exception:
+        pass
     return cat
 
 

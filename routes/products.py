@@ -9,6 +9,7 @@ import logging
 from sqlalchemy.orm import joinedload
 from sqlalchemy import func
 from utils.brand_name import normalize_brand_name
+from services.availability import availability_for, prefetch_delivery_rows
 from extensions import db
 from models import ProductDocument, ProductCharacteristic
 from models.product import Product
@@ -42,27 +43,17 @@ def _is_system_user():
         return False
 
 
-def get_availability_status_for_quantity(quantity: int, statuses_cache=None, supplier_id=None):
-    """Возвращает статус наличия на основе таблицы product_availability_statuses.
-    Сначала проверяет статусы привязанные к поставщику, потом глобальные (без поставщика).
-    Возвращает ПУБЛИЧНЫЙ dict — без supplier_id/supplier_name статуса, иначе гость
-    через availability_status внутри товара узнал бы поставщика (SEO-утечка)."""
+def get_availability_status_for_quantity(quantity: int, statuses_cache=None, supplier_id=None, warehouse_id=None):
+    """Статус наличия без контекста товара (склад → поставщик → общий).
+    Для товаров используйте services.availability.availability_for — там ещё
+    выбор самого быстрого склада и срок поставки. Возвращает ПУБЛИЧНЫЙ dict
+    (без supplier_id/supplier_name статуса — SEO-утечка)."""
+    from services.availability import pick_status
     statuses = statuses_cache
     if statuses is None:
         statuses = ProductAvailabilityStatus.query.filter_by(active=True).order_by(ProductAvailabilityStatus.order).all()
-
-    # Сначала проверяем статусы с привязкой к поставщику товара
-    if supplier_id:
-        for status in statuses:
-            if status.supplier_id == supplier_id and status.check_condition(quantity):
-                return status.to_public_dict()
-
-    # Затем проверяем глобальные статусы (без поставщика)
-    for status in statuses:
-        if status.supplier_id is None and status.check_condition(quantity):
-            return status.to_public_dict()
-
-    return None
+    s = pick_status(statuses, quantity, supplier_id, warehouse_id)
+    return s.to_public_dict() if s is not None else None
 
 def safe_slugify(text):
     """
@@ -167,6 +158,7 @@ def create_draft_product():
             wholesale_price=0,
             quantity=0,
             is_visible=False,
+            auto_visible=False,
             country='',
             brand_id=None,
             description='',
@@ -285,11 +277,28 @@ def finalize_product(product_id):
                 brand_id = None
 
             product.status = status
-            product.is_visible = data.get('is_visible', False)
             product.country = data.get('country', '')
             product.brand_id = brand_id
             product.description = data.get('description', '')
             product.category_id = data.get('category_id')
+            # Финализация — только из админки: видимость из формы считаем
+            # ручным решением (скрыт → «скрыт работником»).
+            from datetime import datetime as _dt
+            from services.visibility import apply_visibility, current_staff_user_id
+            product.auto_visible = True
+            if bool(data.get('is_visible', False)):
+                product.hidden_manually = False
+                product.hidden_by_user_id = None
+                product.hidden_at = None
+            else:
+                staff_id = current_staff_user_id()
+                if staff_id is not None:
+                    product.hidden_manually = True
+                    product.hidden_by_user_id = staff_id
+                    product.hidden_at = _dt.utcnow()
+                else:
+                    product.auto_visible = False
+            apply_visibility(product)
             
             logger.info(f"Поля товара обновлены: name='{product.name}', article='{product.article}', price={product.price}")
             
@@ -462,7 +471,7 @@ def serialize_product(product, availability_status=None, product_images=None, su
     status_value = 'no' if product.status is None else str(product.status)
 
     if availability_status is None:
-        availability_status = get_availability_status_for_quantity(product.quantity or 0, supplier_id=product.supplier_id)
+        availability_status = availability_for(product)
 
     # Все поставщики товара (через product_warehouse_cost.warehouse.supplier
     # + legacy fallback). Если suppliers_map не передан — на лету одним
@@ -514,6 +523,11 @@ def serialize_product(product, availability_status=None, product_images=None, su
         'image': first_image.url if first_image else None,
         'availability_status': availability_status
     }
+    if can_see_supplier:
+        # Сотрудникам — почему товар скрыт и кем (бейджик «СКРЫТ» / фильтр
+        # «Скрыт работником» в админке).
+        from services.visibility import visibility_info
+        product_data.update(visibility_info(product))
 
     return product_data
 
@@ -559,6 +573,7 @@ def get_products_bulk():
             product_images[media.product_id] = media
     
     availability_statuses = ProductAvailabilityStatus.query.filter_by(active=True).order_by(ProductAvailabilityStatus.order).all()
+    prefetch_delivery_rows([p.id for p in products])
     index_map = {product_id: index for index, product_id in enumerate(id_list)}
 
     suppliers_map = load_suppliers_for_products([p.id for p in products])
@@ -566,7 +581,7 @@ def get_products_bulk():
 
     serialized_items = []
     for product in products:
-        availability_status = get_availability_status_for_quantity(product.quantity or 0, availability_statuses, supplier_id=product.supplier_id)
+        availability_status = availability_for(product, availability_statuses)
         serialized_items.append((
             index_map.get(product.id, len(id_list)),
             serialize_product(product, availability_status, product_images, suppliers_map, winning_warehouse_map)
@@ -737,6 +752,9 @@ def get_products():
             query = query.filter(Product.is_visible.is_(True))
         elif visibility_param == 'false':
             query = query.filter(Product.is_visible.is_(False))
+        elif visibility_param == 'manual':
+            # «Скрыт работником» — отдельный показатель от «Скрыт»
+            query = query.filter(Product.hidden_manually.is_(True))
 
         if quantity_param == 'true':
             query = query.filter(Product.quantity > 0)
@@ -792,12 +810,13 @@ def get_products():
                     product_images[media.product_id] = media
             
             availability_statuses = ProductAvailabilityStatus.query.filter_by(active=True).order_by(ProductAvailabilityStatus.order).all()
+            prefetch_delivery_rows([p.id for p in products])
             suppliers_map = load_suppliers_for_products([p.id for p in products])
             winning_warehouse_map = load_winning_warehouse_for_products([p.id for p in products])
             result = [
                 serialize_product(
                     product,
-                    availability_status=get_availability_status_for_quantity(product.quantity or 0, availability_statuses, supplier_id=product.supplier_id),
+                    availability_status=availability_for(product, availability_statuses),
                     product_images=product_images,
                     suppliers_map=suppliers_map,
                     winning_warehouse_map=winning_warehouse_map,
@@ -833,6 +852,7 @@ def get_products():
 
         suppliers_map = load_suppliers_for_products(product_ids)
         winning_warehouse_map = load_winning_warehouse_for_products(product_ids)
+        prefetch_delivery_rows(product_ids)
         result = [serialize_product(product, product_images=product_images, suppliers_map=suppliers_map, winning_warehouse_map=winning_warehouse_map) for product in products]
         return jsonify(result)
 
@@ -987,7 +1007,14 @@ def get_product_by_slug(slug):
         'media': media_data,
         'documents': documents_data,
         'drivers': drivers_data,
+        # Статус наличия + срок поставки считаем на сервере: гостю
+        # supplier_id не отдаём, а без него фронт не мог выбрать бейджик
+        # поставщика.
+        'availability_status': availability_for(product),
     }
+    if can_see_supplier:
+        from services.visibility import visibility_info
+        result.update(visibility_info(product))
 
     return jsonify(result)
 
@@ -1063,7 +1090,9 @@ def create_product():
             wholesale_price=data.get('wholesale_price', 0),
             quantity=data.get('quantity', 0),
             status=status,
-            is_visible=data.get('is_visible', True),
+            is_visible=True,
+            auto_visible=True,
+            hidden_manually=False,
             country=data.get('country', ''),
             brand_id=brand_id,
             supplier_id=supplier_id,
@@ -1071,7 +1100,11 @@ def create_product():
             category_id=category_id,
             is_draft=False
         )
-        
+        from services.visibility import set_requested_visibility, apply_visibility, is_manual_request
+        set_requested_visibility(product, bool(data.get('is_visible', True)), manual=is_manual_request())
+        # Товар в новой (скрытой) категории от синхронизации сразу скрыт.
+        apply_visibility(product)
+
         logger.info(f"Товар создан в памяти: name='{product.name}', article='{product.article}'")
         
         db.session.add(product)
@@ -1143,21 +1176,84 @@ def update_product(product_id):
         product.brand_id = brand_id
         if hasattr(product, 'supplier_id'):
             product.supplier_id = supplier_id
-        product.is_visible = data.get('is_visible', product.is_visible)
         product.country = data.get('country', product.country)
         product.description = data.get('description', product.description)
         product.category_id = data.get('category_id', product.category_id)
 
+        # Видимость — через services/visibility: ручное решение сотрудника
+        # (заголовок от админки) vs мнение автоматики (воркеры). Итог
+        # пересчитывается с учётом выключенных категорий.
+        from services.visibility import (
+            set_requested_visibility, apply_visibility, is_manual_request, visibility_info,
+        )
+        if 'is_visible' in data:
+            set_requested_visibility(product, bool(data['is_visible']), manual=is_manual_request())
+        apply_visibility(product)
+
         logger.info(f"Поля товара обновлены: name='{product.name}', article='{product.article}'")
-        
+
         db.session.commit()
         logger.info(f"Товар успешно обновлен: ID={product.id}")
-        return jsonify({'message': 'Product updated'})
+        return jsonify({
+            'message': 'Product updated',
+            'id': product.id,
+            'is_visible': bool(product.is_visible),
+            **visibility_info(product),
+        })
         
     except Exception as e:
         logger.error(f"Ошибка при обновлении товара ID {product_id}: {str(e)}")
         db.session.rollback()
         return jsonify({'error': 'Ошибка при обновлении товара'}), 500
+
+
+# 🔹 Воркеры поставщиков: «товар жив / не жив у меня» пачкой.
+# Итоговая видимость = жив хотя бы у одного поставщика, с учётом ручного
+# скрытия и выключенных категорий (services/visibility).
+@products_bp.route('/supplier-status', methods=['POST'])
+def update_supplier_statuses():
+    if not _is_system_user():
+        return jsonify({'error': 'Нет доступа'}), 403
+    data = request.get_json(silent=True) or {}
+    try:
+        supplier_id = int(data.get('supplier_id'))
+    except (TypeError, ValueError):
+        return jsonify({'error': 'supplier_id обязателен'}), 400
+    if not Supplier.query.get(supplier_id):
+        return jsonify({'error': f'Поставщик {supplier_id} не найден'}), 400
+    items = data.get('items') or []
+    if not isinstance(items, list):
+        return jsonify({'error': 'items должен быть списком'}), 400
+    if len(items) > 5000:
+        return jsonify({'error': 'Не больше 5000 позиций за запрос'}), 400
+    from services.visibility import upsert_supplier_statuses
+    try:
+        n = upsert_supplier_statuses(supplier_id, items)
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        logger.error(f"supplier-status error: {e}")
+        return jsonify({'error': 'Ошибка сохранения статусов поставщика'}), 500
+    return jsonify({'success': True, 'updated': n})
+
+
+# 🔹 Разбивка видимости одного товара (для админки)
+@products_bp.route('/<int:product_id>/visibility', methods=['GET'])
+def get_product_visibility(product_id):
+    if not _is_system_user():
+        return jsonify({'error': 'Нет доступа'}), 403
+    from services.visibility import visibility_info
+    from models.product_supplier_status import ProductSupplierStatus
+    product = Product.query.get_or_404(product_id)
+    rows = ProductSupplierStatus.query.filter_by(product_id=product_id).all()
+    names = {s.id: s.name for s in Supplier.query.filter(
+        Supplier.id.in_([r.supplier_id for r in rows] or [-1])).all()}
+    return jsonify({
+        'id': product.id,
+        'is_visible': bool(product.is_visible),
+        **visibility_info(product),
+        'suppliers': [{**r.to_dict(), 'supplier_name': names.get(r.supplier_id)} for r in rows],
+    })
 
 
 # 🔹 Удалить товар + папку
@@ -1515,10 +1611,8 @@ def search_products():
     
     # ✅ Загружаем все правила статусов наличия ОДИН раз (вместо HTTP-вызова на каждый товар)
     availability_statuses = ProductAvailabilityStatus.query.filter_by(active=True).order_by(ProductAvailabilityStatus.order).all()
+    prefetch_delivery_rows([p.id for p in products])
 
-    def compute_availability_status(quantity, supplier_id=None):
-        """Вычисляет статус наличия по количеству (in-memory, без HTTP)"""
-        return get_availability_status_for_quantity(quantity, availability_statuses, supplier_id=supplier_id)
 
     from utils.public_viewer import get_public_viewer_flags
     can_see_supplier, can_see_wholesale = get_public_viewer_flags()
@@ -1569,7 +1663,7 @@ def search_products():
             'category_id': p.category_id,
             'category': category_info,
             'image': first_image.url if first_image else None,
-            'availability_status': compute_availability_status(p.quantity or 0, supplier_id=p.supplier_id)
+            'availability_status': availability_for(p, availability_statuses)
         })
 
     if structured_response:
@@ -1764,6 +1858,7 @@ def get_products_by_brand_detailed(brand_name):
 
         products = query.offset((page - 1) * per_page).limit(per_page).all()
         availability_statuses = ProductAvailabilityStatus.query.filter_by(active=True).order_by(ProductAvailabilityStatus.order).all()
+        prefetch_delivery_rows([p.id for p in products])
 
         # ✅ ОПТИМИЗАЦИЯ: Загружаем все изображения одним запросом
         product_ids = [p.id for p in products]
@@ -1820,7 +1915,7 @@ def get_products_by_brand_detailed(brand_name):
                     }
             
             # Получаем статус наличия на основе таблицы
-            availability_status = get_availability_status_for_quantity(p.quantity or 0, availability_statuses, supplier_id=p.supplier_id)
+            availability_status = availability_for(p, availability_statuses)
 
             result.append({
                 'id': p.id,
@@ -2020,6 +2115,7 @@ def get_products_by_brand_and_category(brand_name):
 
         products = query.offset((page - 1) * per_page).limit(per_page).all()
         availability_statuses = ProductAvailabilityStatus.query.filter_by(active=True).order_by(ProductAvailabilityStatus.order).all()
+        prefetch_delivery_rows([p.id for p in products])
 
         # ✅ ОПТИМИЗАЦИЯ: Загружаем все изображения одним запросом
         product_ids = [p.id for p in products]
@@ -2064,7 +2160,7 @@ def get_products_by_brand_and_category(brand_name):
                     'background_color': p.status_info.background_color,
                     'text_color': p.status_info.text_color
                     }
-            availability_status = get_availability_status_for_quantity(p.quantity or 0, availability_statuses, supplier_id=p.supplier_id)
+            availability_status = availability_for(p, availability_statuses)
 
             result.append({
                 'id': p.id,

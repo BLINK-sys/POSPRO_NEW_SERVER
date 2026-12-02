@@ -13,7 +13,15 @@ class Product(db.Model):
     price = db.Column(db.Float, nullable=False)
     wholesale_price = db.Column(db.Float)
     quantity = db.Column(db.Integer, default=0)
+    # Итоговая видимость на сайте. НЕ писать напрямую — считается в
+    # services/visibility.apply_visibility() из трёх входов ниже + категории.
     is_visible = db.Column(db.Boolean, default=True)
+    # Мнение автоматики (поставщики/синхронизация): жив ли товар.
+    auto_visible = db.Column(db.Boolean, nullable=False, default=True, server_default=db.text('true'))
+    # Скрыт работником вручную — автоматика такой товар не открывает.
+    hidden_manually = db.Column(db.Boolean, nullable=False, default=False, server_default=db.text('false'))
+    hidden_by_user_id = db.Column(db.Integer, db.ForeignKey('system_users.id', ondelete='SET NULL'), nullable=True)
+    hidden_at = db.Column(db.DateTime, nullable=True)
     country = db.Column(db.String(100))
     brand_id = db.Column(db.Integer, db.ForeignKey('brand.id'), nullable=True)
     brand_info = db.relationship('Brand', backref='products', lazy='joined')

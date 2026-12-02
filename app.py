@@ -726,6 +726,39 @@ def create_app():
             db.session.rollback()
             print(f"⚠️ Миграция pg_trgm + idx_product_name_trgm: {e}")
 
+        # Видимость товара из трёх входов (SEO-аудит, этап 0, 2026-12-03):
+        # auto_visible — мнение автоматики/поставщиков, hidden_manually —
+        # скрыт работником (+кем/когда). is_visible становится производным,
+        # см. services/visibility. Бэкфилл auto_visible := is_visible, чтобы
+        # после миграции видимость не изменилась ни у одного товара.
+        stage0_migrations = [
+            "ALTER TABLE product ADD COLUMN IF NOT EXISTS auto_visible BOOLEAN",
+            "UPDATE product SET auto_visible = COALESCE(is_visible, TRUE) WHERE auto_visible IS NULL",
+            "ALTER TABLE product ALTER COLUMN auto_visible SET DEFAULT TRUE",
+            "ALTER TABLE product ALTER COLUMN auto_visible SET NOT NULL",
+            "ALTER TABLE product ADD COLUMN IF NOT EXISTS hidden_manually BOOLEAN NOT NULL DEFAULT FALSE",
+            "ALTER TABLE product ADD COLUMN IF NOT EXISTS hidden_by_user_id INTEGER "
+            "REFERENCES system_users(id) ON DELETE SET NULL",
+            "ALTER TABLE product ADD COLUMN IF NOT EXISTS hidden_at TIMESTAMP",
+            "CREATE INDEX IF NOT EXISTS idx_product_hidden_manually ON product(hidden_manually) "
+            "WHERE hidden_manually",
+            "CREATE INDEX IF NOT EXISTS idx_pss_supplier ON product_supplier_status(supplier_id)",
+            "ALTER TABLE category ADD COLUMN IF NOT EXISTS is_new BOOLEAN NOT NULL DEFAULT FALSE",
+            "ALTER TABLE product_availability_statuses ADD COLUMN IF NOT EXISTS warehouse_id INTEGER "
+            "REFERENCES warehouse(id) ON DELETE SET NULL",
+            "ALTER TABLE product_availability_statuses ADD COLUMN IF NOT EXISTS "
+            "delivery_format VARCHAR(10) NOT NULL DEFAULT 'range'",
+            "ALTER TABLE product_warehouse_cost ADD COLUMN IF NOT EXISTS lead_days INTEGER",
+            "ALTER TABLE product_warehouse_cost ADD COLUMN IF NOT EXISTS receipt_date DATE",
+        ]
+        for stmt in stage0_migrations:
+            try:
+                db.session.execute(db.text(stmt))
+                db.session.commit()
+            except Exception as e:
+                db.session.rollback()
+                print(f"⚠️ Миграция этапа 0 [{stmt[:60]}]: {e}")
+
         # Создаем системного пользователя по умолчанию
         create_default_system_user()
 

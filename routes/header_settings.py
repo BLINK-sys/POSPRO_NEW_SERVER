@@ -134,6 +134,12 @@ def _serialize_menu_item(
     }
     if item.kind == 'category':
         cat = Category.query.get(item.category_id) if item.category_id else None
+        if public_only and cat is not None:
+            # Выключенная категория (сама или через предка) из публичной
+            # шапки пропадает — вместе с вложенными пунктами.
+            from services.visibility import hidden_category_ids
+            if cat.id in hidden_category_ids():
+                return None
         out['category_id'] = item.category_id
         out['name'] = cat.name if cat else '(категория удалена)'
         out['slug'] = cat.slug if cat else None
@@ -148,9 +154,11 @@ def _serialize_menu_item(
             q = q.filter_by(is_active=True)
         kids = q.order_by(HeaderMenuItem.order, HeaderMenuItem.id).all()
         out['children'] = [
-            _serialize_menu_item(k, include_products=include_products,
-                                 include_children=True, public_only=public_only)
-            for k in kids
+            s for s in (
+                _serialize_menu_item(k, include_products=include_products,
+                                     include_children=True, public_only=public_only)
+                for k in kids
+            ) if s is not None
         ]
     return out
 
@@ -174,6 +182,8 @@ def get_public_header():
     menu_items = []
     for it in items:
         serialized = _serialize_menu_item(it, include_children=True, public_only=True)
+        if serialized is None:
+            continue
         # Фильтруем: у пункта должен быть slug (для перехода) ИЛИ children
         # (тогда клик разворачивает dropdown). Если нет ни того ни другого —
         # рендерить нечего.

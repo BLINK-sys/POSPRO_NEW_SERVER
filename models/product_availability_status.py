@@ -13,6 +13,11 @@ class ProductAvailabilityStatus(db.Model):
     order = db.Column(db.Integer, default=0)  # Порядок сортировки
     active = db.Column(db.Boolean, default=True)  # Активен ли статус
     supplier_id = db.Column(db.Integer, db.ForeignKey('supplier.id', ondelete='SET NULL'), nullable=True)  # Поставщик
+    # Конкретный склад поставщика. NULL = все склады поставщика.
+    warehouse_id = db.Column(db.Integer, db.ForeignKey('warehouse.id', ondelete='SET NULL'), nullable=True)
+    # Формат срока при включённом «Поступлении»: 'range' → «Под заказ, 8–11 дней»,
+    # 'date' → «Ожидается — 10.12.2026».
+    delivery_format = db.Column(db.String(10), nullable=False, default='range', server_default='range')
 
     # Режим «Поступление»: шильдик дополняется датой ожидаемого поступления
     # (сегодня + arrival_days). Условие срабатывания (operator/value) остаётся
@@ -23,6 +28,7 @@ class ProductAvailabilityStatus(db.Model):
     arrival_days = db.Column(db.Integer, nullable=True)
 
     supplier = db.relationship('Supplier', backref='availability_statuses', lazy=True)
+    warehouse = db.relationship('Warehouse', lazy=True)
 
     def to_dict(self):
         """Полный dict — для админки (CRM, где редактируются статусы)."""
@@ -37,8 +43,11 @@ class ProductAvailabilityStatus(db.Model):
             'active': self.active,
             'supplier_id': self.supplier_id,
             'supplier_name': self.supplier.name if self.supplier else None,
+            'warehouse_id': self.warehouse_id,
+            'warehouse_name': self.warehouse.name if self.warehouse else None,
             'is_arrival_status': bool(self.is_arrival_status),
             'arrival_days': self.arrival_days,
+            'delivery_format': self.delivery_format or 'range',
         }
 
     def to_public_dict(self):
@@ -57,6 +66,7 @@ class ProductAvailabilityStatus(db.Model):
             'active': self.active,
             'is_arrival_status': bool(self.is_arrival_status),
             'arrival_days': self.arrival_days,
+            'delivery_format': self.delivery_format or 'range',
         }
 
     def get_formula_display(self):

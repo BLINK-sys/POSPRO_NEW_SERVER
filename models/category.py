@@ -10,7 +10,12 @@ class Category(db.Model):
     description = db.Column(db.Text, nullable=True)
     image_url = db.Column(db.String(255), nullable=True)
     order = db.Column(db.Integer, nullable=False, default=0)
+    # «Виден/Скрыт» в админке. Выключение = категория, все её подкатегории
+    # и все их товары скрыты от гостей (services/visibility).
     show_in_menu = db.Column(db.Boolean, nullable=False, default=True)
+    # Создана автоматически синхронизацией поставщика и ещё не разобрана
+    # менеджером (таб «Новые категории»). Такие создаются скрытыми.
+    is_new = db.Column(db.Boolean, nullable=False, default=False, server_default=db.text('false'))
 
     # ✅ Индексы для оптимизации запросов
     __table_args__ = (
@@ -28,5 +33,6 @@ class Category(db.Model):
             'description': self.description,
             'image_url': self.image_url,
             'order': self.order,
-            'show_in_menu': self.show_in_menu
+            'show_in_menu': self.show_in_menu,
+            'is_new': bool(self.is_new),
         }

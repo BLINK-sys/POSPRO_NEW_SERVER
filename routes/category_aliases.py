@@ -366,6 +366,169 @@ def merge_categories():
         return jsonify({'error': f'Ошибка при merge: {e}'}), 500
 
 
+# ============ Новые категории от синхронизации (таб «Новые категории») ============
+
+def _after_category_change(category_ids):
+    """Сбросить кэш скрытых категорий и пересчитать видимость товаров."""
+    from services.visibility import invalidate_category_cache, recompute_products_sql
+    invalidate_category_cache()
+    recompute_products_sql(category_ids)
+
+
+@category_aliases_bp.route('/categories/new', methods=['GET'])
+@jwt_required()
+def list_new_categories():
+    """Категории, созданные синхронизацией и ещё не разобранные (is_new).
+    Плоским списком с путём, числом товаров и именами поставщиков."""
+    if not _check_admin():
+        return jsonify({'error': 'Доступ запрещён'}), 403
+    all_cats = Category.query.all()
+    by_id = {c.id: c for c in all_cats}
+    new_cats = [c for c in all_cats if c.is_new]
+    if not new_cats:
+        return jsonify({'success': True, 'categories': []})
+    ids = [c.id for c in new_cats]
+    counts = dict(db.session.query(Product.category_id, func.count(Product.id))
+                  .filter(Product.category_id.in_(ids)).group_by(Product.category_id).all())
+    alias_rows = CategoryAlias.query.filter(CategoryAlias.category_id.in_(ids)).all()
+    aliases = {}
+    for a in alias_rows:
+        aliases.setdefault(a.category_id, []).append({'source': a.source, 'name': a.alias_name})
+
+    def path_of(c):
+        names, cur, guard = [], c, 0
+        while cur is not None and guard < 64:
+            names.insert(0, cur.name)
+            cur = by_id.get(cur.parent_id)
+            guard += 1
+        return names
+
+    out = [{
+        'id': c.id,
+        'name': c.name,
+        'slug': c.slug,
+        'parent_id': c.parent_id,
+        'parent_is_new': bool(by_id[c.parent_id].is_new) if c.parent_id in by_id else False,
+        'path': path_of(c),
+        'products_count': counts.get(c.id, 0),
+        'sources': aliases.get(c.id, []),
+    } for c in new_cats]
+    out.sort(key=lambda x: x['path'])
+    return jsonify({'success': True, 'categories': out})
+
+
+def _relink_aliases_into(target_id, subtree_ids):
+    """Перевесить алиасы ветки на target, не нарушая UNIQUE(source,parent,name)."""
+    existing = {(a.source, a.parent_id, (a.alias_name or '').lower())
+                for a in CategoryAlias.query.filter(CategoryAlias.parent_id == target_id).all()}
+    moved = 0
+    rows = CategoryAlias.query.filter(
+        (CategoryAlias.category_id.in_(subtree_ids)) | (CategoryAlias.parent_id.in_(subtree_ids))
+    ).all()
+    for a in rows:
+        if a.category_id in subtree_ids:
+            a.category_id = target_id
+        if a.parent_id in subtree_ids:
+            key = (a.source, target_id, (a.alias_name or '').lower())
+            if key in existing:
+                db.session.delete(a)
+                continue
+            a.parent_id = target_id
+            existing.add(key)
+        moved += 1
+    return moved
+
+
+@category_aliases_bp.route('/categories/<int:category_id>/merge-into', methods=['POST'])
+@jwt_required()
+def merge_new_category_into(category_id):
+    """Слить новую категорию в существующую.
+
+    Body: {target_id, with_children: bool}
+      with_children=true  — вся ветка (категория + все подкатегории) целиком
+                            вливается в target: товары → target, алиасы ветки →
+                            target, категории ветки удаляются. Следующая
+                            синхронизация сразу пойдёт в target.
+      with_children=false — только этот узел (как обычный merge): товары и
+                            алиасы → target, подкатегории переезжают под target
+                            и остаются в табе «Новые» для отдельного решения.
+    """
+    if not _check_admin():
+        return jsonify({'error': 'Доступ запрещён'}), 403
+    data = request.json or {}
+    target_id = data.get('target_id')
+    with_children = bool(data.get('with_children', True))
+    src = Category.query.get(category_id)
+    tgt = Category.query.get(target_id) if target_id else None
+    if src is None or tgt is None:
+        return jsonify({'error': 'Категория не найдена'}), 404
+    from services.visibility import descendant_ids
+    subtree = descendant_ids(src.id)
+    if tgt.id in subtree:
+        return jsonify({'error': 'Нельзя слить категорию в её же подкатегорию'}), 400
+    try:
+        if not with_children:
+            result = _merge_categories_impl(src.id, tgt.id)
+        else:
+            if not tgt.image_url and src.image_url:
+                tgt.image_url = src.image_url
+            products_moved = db.session.execute(
+                text('UPDATE product SET category_id = :t WHERE category_id = ANY(:ids)'),
+                {'t': tgt.id, 'ids': subtree},
+            ).rowcount or 0
+            aliases = _relink_aliases_into(tgt.id, set(subtree))
+            for tbl in ('header_menu_items', 'homepage_categories'):
+                db.session.execute(
+                    text(f'UPDATE {tbl} SET category_id = :t WHERE category_id = ANY(:ids)'),
+                    {'t': tgt.id, 'ids': subtree},
+                )
+            db.session.execute(text('DELETE FROM search_page_categories WHERE category_id = ANY(:ids)'),
+                               {'ids': subtree})
+            db.session.flush()
+            # Удаляем ветку снизу вверх: сначала отвязываем родителей
+            db.session.execute(text('UPDATE category SET parent_id = NULL WHERE id = ANY(:ids)'),
+                               {'ids': subtree})
+            db.session.execute(text('DELETE FROM category WHERE id = ANY(:ids)'), {'ids': subtree})
+            result = {'products_moved': products_moved, 'aliases_relinked': aliases,
+                      'categories_removed': len(subtree)}
+        db.session.flush()
+        from services.visibility import descendant_ids as _desc
+        _after_category_change(_desc(tgt.id))
+        db.session.commit()
+        return jsonify({'success': True, **result})
+    except ValueError as e:
+        db.session.rollback()
+        return jsonify({'error': str(e)}), 400
+    except Exception as e:  # noqa: BLE001
+        db.session.rollback()
+        return jsonify({'error': f'Ошибка слияния: {e}'}), 500
+
+
+@category_aliases_bp.route('/categories/<int:category_id>/accept', methods=['POST'])
+@jwt_required()
+def accept_new_category(category_id):
+    """Принять новую категорию как есть: снять метку is_new и включить.
+    Body: {with_children: bool, enable: bool (по умолчанию true)}"""
+    if not _check_admin():
+        return jsonify({'error': 'Доступ запрещён'}), 403
+    data = request.json or {}
+    with_children = bool(data.get('with_children', True))
+    enable = bool(data.get('enable', True))
+    cat = Category.query.get(category_id)
+    if cat is None:
+        return jsonify({'error': 'Категория не найдена'}), 404
+    from services.visibility import descendant_ids
+    ids = descendant_ids(cat.id) if with_children else [cat.id]
+    Category.query.filter(Category.id.in_(ids)).update(
+        {Category.is_new: False, Category.show_in_menu: enable}, synchronize_session=False)
+    # Родитель-«новый» тоже должен быть включён, иначе ветка останется
+    # скрытой через предка.
+    db.session.flush()
+    _after_category_change(descendant_ids(cat.id))
+    db.session.commit()
+    return jsonify({'success': True, 'accepted': len(ids)})
+
+
 # ============ Похожие категории (fuzzy pairs) ============
 
 @category_aliases_bp.route('/categories/find-similar', methods=['GET'])
