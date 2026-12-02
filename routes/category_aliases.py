@@ -529,6 +529,22 @@ def accept_new_category(category_id):
     return jsonify({'success': True, 'accepted': len(ids)})
 
 
+@category_aliases_bp.route('/categories/resolve-preview', methods=['POST'])
+@jwt_required()
+def resolve_preview():
+    """Пробный прогон резолвера без записи: куда лягут пути категорий
+    поставщика. Body: {source, paths: [["Родитель", "Дочка"], ...]} (до 2000)."""
+    if not _check_admin():
+        return jsonify({'error': 'Доступ запрещён'}), 403
+    data = request.json or {}
+    paths = data.get('paths') or []
+    if not isinstance(paths, list) or len(paths) > 2000:
+        return jsonify({'error': 'paths: список до 2000 путей'}), 400
+    from services.category_resolver import preview_resolve_path
+    out = [{'path': p, **preview_resolve_path(data.get('source'), p)} for p in paths if isinstance(p, list)]
+    return jsonify({'success': True, 'results': out})
+
+
 # ============ Похожие категории (fuzzy pairs) ============
 
 @category_aliases_bp.route('/categories/find-similar', methods=['GET'])

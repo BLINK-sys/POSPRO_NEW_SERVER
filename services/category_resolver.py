@@ -243,3 +243,34 @@ def resolve_category_path(source: Optional[str], path: Iterable[str]) -> int:
     if last_id is None:
         raise ValueError('resolve_category_path: пустой путь категории')
     return last_id
+
+
+def preview_resolve_path(source: Optional[str], path: Iterable[str]) -> dict:
+    """Пробный прогон resolve_category_path без записи в БД.
+
+    Возвращает {'status': 'ok', 'category_id', 'fuzzy': bool} если весь путь
+    ложится в существующие категории, или {'status': 'new', 'new_from': i,
+    'parent_id'} — с какого уровня синхронизация создала бы новую (скрытую)
+    ветку.
+    """
+    parent_id: Optional[int] = None
+    fuzzy_hit = False
+    names = [(n or '').strip() for n in path]
+    names = [n for n in names if n]
+    for i, raw in enumerate(names):
+        alias = _find_alias(source, parent_id, raw)
+        if alias is None and source is not None:
+            alias = _find_alias_any_source(parent_id, raw)
+        if alias is not None:
+            parent_id = alias.category_id
+            continue
+        normalized = normalize_name(raw)
+        cat = _find_category_exact(parent_id, normalized)
+        if cat is None:
+            cat = _find_category_fuzzy(parent_id, normalized)
+            if cat is not None:
+                fuzzy_hit = True
+        if cat is None:
+            return {'status': 'new', 'new_from': i, 'parent_id': parent_id}
+        parent_id = cat.id
+    return {'status': 'ok', 'category_id': parent_id, 'fuzzy': fuzzy_hit}

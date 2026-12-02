@@ -267,6 +267,25 @@ def delete_product_cost(cost_id):
     return jsonify({'success': True, 'message': 'Удалено'}), 200
 
 
+def _apply_lead_fields(pwc, item):
+    """Срок поставщика для «под заказ» (services/availability):
+    lead_days — дни до отгрузки, receipt_date — дата прихода партии (YYYY-MM-DD).
+    Пишем только если ключ передан (null = сбросить)."""
+    from datetime import date as _date
+    if 'lead_days' in item:
+        v = item.get('lead_days')
+        try:
+            pwc.lead_days = int(v) if v not in (None, '') and int(v) > 0 else None
+        except (TypeError, ValueError):
+            pwc.lead_days = None
+    if 'receipt_date' in item:
+        v = item.get('receipt_date')
+        try:
+            pwc.receipt_date = _date.fromisoformat(str(v)[:10]) if v else None
+        except ValueError:
+            pwc.receipt_date = None
+
+
 @product_costs_bp.route('/bulk', methods=['POST'])
 @jwt_required()
 def bulk_create_costs():
@@ -311,6 +330,7 @@ def bulk_create_costs():
             pwc.cost_price = float(cost_price)
             if quantity is not None:
                 pwc.quantity = quantity
+            _apply_lead_fields(pwc, item)
             _try_calculate(pwc)
             updated += 1
         else:
@@ -320,6 +340,7 @@ def bulk_create_costs():
                 cost_price=float(cost_price),
                 quantity=quantity if quantity is not None else 0
             )
+            _apply_lead_fields(pwc, item)
             _try_calculate(pwc)
             db.session.add(pwc)
             created += 1
@@ -420,6 +441,7 @@ def upsert_many_costs():
             pwc.quantity = qty
             if has_note_key:
                 pwc.note = note if isinstance(note, str) else None
+            _apply_lead_fields(pwc, item)
             _try_calculate(pwc)
             updated += 1
         else:
@@ -430,6 +452,7 @@ def upsert_many_costs():
                 quantity=qty,
                 note=note if has_note_key and isinstance(note, str) else None,
             )
+            _apply_lead_fields(pwc, item)
             _try_calculate(pwc)
             db.session.add(pwc)
             existing_by_wh[wh_id] = pwc
@@ -588,3 +611,22 @@ def _apply_min_price(product_id: int):
         product.supplier_id = warehouse.supplier_id
     product.quantity = (best_cost.quantity or 0) if use_quantity else 0
     db.session.commit()
+
+
+@product_costs_bp.route('/product-ids', methods=['GET'])
+@jwt_required()
+def product_ids_by_supplier():
+    """id товаров, у которых есть себестоимость на складах поставщика.
+    Воркеру нужно, чтобы отметить «пропал у меня» именно свои товары —
+    product.supplier_id не годится (это поставщик-победитель по цене)."""
+    if not check_admin():
+        return jsonify({'success': False, 'message': 'Доступ запрещён'}), 403
+    supplier_id = request.args.get('supplier_id', type=int)
+    if not supplier_id:
+        return jsonify({'success': False, 'message': 'supplier_id обязателен'}), 400
+    rows = db.session.execute(db.text("""
+        SELECT DISTINCT pwc.product_id
+        FROM product_warehouse_cost pwc JOIN warehouse w ON w.id = pwc.warehouse_id
+        WHERE w.supplier_id = :s
+    """), {'s': supplier_id}).fetchall()
+    return jsonify({'success': True, 'data': [r[0] for r in rows]})
