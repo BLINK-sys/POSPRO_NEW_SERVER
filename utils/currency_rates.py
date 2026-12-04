@@ -1,5 +1,11 @@
-import requests
+import logging
 from typing import Dict
+
+import requests
+
+from utils.currency_rates_fallback import fetch_currency_data as fetch_fallback_currency_data
+
+logger = logging.getLogger(__name__)
 
 
 def fetch_halyk_rates(markup: float = 0.01) -> Dict[str, float]:
@@ -15,13 +21,17 @@ def fetch_halyk_rates(markup: float = 0.01) -> Dict[str, float]:
         "Referer": "https://halykbank.kz/exchange-rates"
     }
 
-    response = requests.get(URL, headers=headers, timeout=15)
-    response.raise_for_status()
-
-    data = response.json()
-
-    if not data.get("result") or not data.get("data"):
-        raise ValueError("Неверный формат ответа от API Halyk Bank")
+    try:
+        response = requests.get(URL, headers=headers, timeout=15)
+        response.raise_for_status()
+        data = response.json()
+        if not data.get("result") or not data.get("data"):
+            raise ValueError("Неверный формат ответа от API Halyk Bank")
+    except Exception as e:  # noqa: BLE001
+        # Основной адрес банка не ответил — те же данные через запасной
+        # (utils/currency_rates_fallback.py). Если и он упадёт — ошибка выше.
+        logger.warning('Основной адрес курсов Halyk недоступен (%s); беру с запасного', e)
+        data = fetch_fallback_currency_data()
 
     currency_history = data["data"].get("currencyHistory", [])
     if not currency_history:
