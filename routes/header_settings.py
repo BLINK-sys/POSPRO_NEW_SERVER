@@ -135,10 +135,10 @@ def _serialize_menu_item(
     if item.kind == 'category':
         cat = Category.query.get(item.category_id) if item.category_id else None
         if public_only and cat is not None:
-            # Выключенная категория (сама или через предка) из публичной
-            # шапки пропадает — вместе с вложенными пунктами.
-            from services.visibility import hidden_category_ids
-            if cat.id in hidden_category_ids():
+            # Выключенная (сама или через предка) или пустая (п.201)
+            # категория из публичной шапки пропадает — вместе с вложенными.
+            from services.visibility import public_hidden_category_ids
+            if cat.id in public_hidden_category_ids():
                 return None
         out['category_id'] = item.category_id
         out['name'] = cat.name if cat else '(категория удалена)'

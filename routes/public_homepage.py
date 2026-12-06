@@ -75,9 +75,10 @@ def get_sitemap_slugs():
         row[0] for row in
         query.with_entities(Product.slug).all()
     ]
-    # Выключенные категории (сами или через предка) в sitemap не попадают
-    from services.visibility import hidden_category_ids
-    hidden_cats = hidden_category_ids()
+    # Выключенные (сами или через предка) и пустые (нет видимых товаров во
+    # всём поддереве, п.201) категории в sitemap не попадают
+    from services.visibility import public_hidden_category_ids
+    hidden_cats = public_hidden_category_ids()
     category_slugs = [
         slug for cid, slug in
         Category.query.with_entities(Category.id, Category.slug).all()
@@ -230,8 +231,9 @@ def get_homepage_data():
     blocks_data = []
     # Гостям не показываем выключенные категории и скрытые товары в блоках
     # главной; сотрудникам — показываем с флагами для бейджика «СКРЫТ».
-    from services.visibility import hidden_category_ids
+    from services.visibility import hidden_category_ids, empty_category_ids
     hidden_cats = hidden_category_ids()
+    empty_cats = empty_category_ids()
     is_staff = can_see_supplier
 
     for block in blocks:
@@ -241,13 +243,14 @@ def get_homepage_data():
         for item in block_items:
             if block.type in ['category', 'categories']:
                 cat = categories.get(item.item_id)
-                if cat and (is_staff or cat.id not in hidden_cats):
+                if cat and (is_staff or (cat.id not in hidden_cats and cat.id not in empty_cats)):
                     items_data.append({
                         'id': cat.id,
                         'name': cat.name,
                         'slug': cat.slug,
                         'image_url': cat.image_url,
                         'is_hidden': cat.id in hidden_cats,
+                        'is_empty': cat.id in empty_cats,
                     })
             elif block.type in ['brand', 'brands']:
                 br = brands.get(item.item_id)
@@ -403,9 +406,14 @@ def get_catalog_categories():
         counts_query = counts_q.group_by(Product.category_id).all()
         product_counts = {category_id: count for category_id, count in counts_query}
 
-    # Сотрудникам отдаём и выключенные — с флагом is_hidden (бейджик «СКРЫТ»)
-    from services.visibility import hidden_category_ids
+    # Сотрудникам отдаём и выключенные — с флагом is_hidden (бейджик «СКРЫТ»),
+    # и пустые — с флагом is_empty. Гостю пустые (нет видимых товаров во
+    # всём поддереве, п.201) в меню не показываем.
+    from services.visibility import hidden_category_ids, empty_category_ids
     hidden_cats = hidden_category_ids()
+    empty_cats = empty_category_ids()
+    if not show_hidden:
+        all_categories = [c for c in all_categories if c.id not in empty_cats]
 
     # Создаем словарь для быстрого доступа
     categories_dict = {c.id: {
@@ -417,6 +425,7 @@ def get_catalog_categories():
         'parent_id': c.parent_id,
         'order': c.order,
         'is_hidden': c.id in hidden_cats,
+        'is_empty': c.id in empty_cats,
                         'children': [],
                         'product_count': product_counts.get(c.id, 0)
     } for c in all_categories}
@@ -665,8 +674,8 @@ def get_section_card_page(slug: str):
     if root_category_ids:
         root_cats = Category.query.filter(Category.id.in_(root_category_ids)).all()
         if not show_hidden:
-            from services.visibility import hidden_category_ids
-            _hidden = hidden_category_ids()
+            from services.visibility import public_hidden_category_ids
+            _hidden = public_hidden_category_ids()
             root_cats = [c for c in root_cats if c.id not in _hidden]
         # Сохраним порядок из привязок карточки
         order_map = {cid: i for i, cid in enumerate(root_category_ids)}
@@ -880,8 +889,9 @@ def get_category_with_children_and_products(slug):
 
     # Выключенная категория (сама или через предка): гостю — 404,
     # сотруднику — отдаём с is_hidden (бейджик «СКРЫТ»).
-    from services.visibility import hidden_category_ids
+    from services.visibility import hidden_category_ids, empty_category_ids
     hidden_cats = hidden_category_ids()
+    empty_cats = empty_category_ids()
     category_hidden = category.id in hidden_cats
     if category_hidden and not show_hidden:
         from flask import abort
@@ -897,7 +907,9 @@ def get_category_with_children_and_products(slug):
         'description': c.description,
         'parent_id': c.parent_id,
         'is_hidden': c.id in hidden_cats,
-    } for c in child_categories if show_hidden or c.id not in hidden_cats]
+        'is_empty': c.id in empty_cats,
+    } for c in child_categories
+        if show_hidden or (c.id not in hidden_cats and c.id not in empty_cats)]
 
     # ✅ ПАГИНАЦИЯ: Получаем параметры пагинации и фильтрации
     page = request.args.get('page', default=1, type=int) or 1
@@ -1059,6 +1071,8 @@ def get_category_with_children_and_products(slug):
             'description': category.description,
             'parent_id': category.parent_id,
             'is_hidden': category_hidden,
+            # Пустая (п.201): страница открывается, но фронт ставит noindex
+            'is_empty': category.id in empty_cats,
         },
         'children': children_data,
         'products': products_data,

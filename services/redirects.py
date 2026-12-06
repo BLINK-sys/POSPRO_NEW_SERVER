@@ -85,6 +85,13 @@ def _category_tree():
     return parent, slug, is_new, hidden
 
 
+def _avoid_ids(hidden: frozenset) -> frozenset:
+    """Куда не уводим: выключенные + пустые (п.201) — иначе клиент со
+    скрытого товара попадает на пустую страницу категории."""
+    from services.visibility import empty_category_ids
+    return hidden | empty_category_ids()
+
+
 def _nearest_visible(cid: Optional[int], parent: dict, slug: dict, hidden: frozenset) -> str:
     """Путь ближайшей включённой категории начиная с cid (включительно)."""
     guard = 0
@@ -102,13 +109,14 @@ def _build_raw_map() -> dict:
     """{source: [target, code, kind]} до склейки. kind: t=таблица,
     p=скрытый товар, c=выключенная категория."""
     parent, slug, is_new, hidden = _category_tree()
+    avoid = _avoid_ids(hidden)
     items: dict[str, list] = {}
 
     # Выключенные категории (новые нераспознанные — 404, не редиректим)
     for cid in hidden:
         if cid in is_new or not slug.get(cid):
             continue
-        items[category_path(slug[cid])] = [_nearest_visible(parent.get(cid), parent, slug, hidden), 302, 'c']
+        items[category_path(slug[cid])] = [_nearest_visible(parent.get(cid), parent, slug, avoid), 302, 'c']
 
     # Скрытые товары
     prows = db.session.query(Product.id, Product.slug, Product.category_id, Product.hidden_manually) \
@@ -129,7 +137,7 @@ def _build_raw_map() -> dict:
             st = statuses.get(r.id) or []
             if st and not any(a for a, _ in st) and all((rsn or '') in PERMANENT_REASONS for _, rsn in st):
                 code = 301
-        items[f'/product/{r.slug}/'] = [_nearest_visible(r.category_id, parent, slug, hidden), code, 'p']
+        items[f'/product/{r.slug}/'] = [_nearest_visible(r.category_id, parent, slug, avoid), code, 'p']
 
     # Таблица — приоритет над вычисляемыми. Исключение: редирект удалённой/
     # слитой категории, если категорию с тем же slug потом создали заново —

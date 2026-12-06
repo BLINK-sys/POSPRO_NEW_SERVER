@@ -79,6 +79,50 @@ def compute_hidden_ids(rows) -> frozenset:
 
 def invalidate_category_cache() -> None:
     _hidden_cache['at'] = 0.0
+    _empty_cache['at'] = 0.0
+
+
+# Пустые категории (п.201): ни одного видимого товара во всём поддереве.
+# Сами категории не выключаются — гостю и Google их не показываем в меню и
+# карте сайта, страница отдаётся с noindex; сотрудник видит всё. Пустота
+# меняется после каждой синхронизации поставщиков, поэтому только кэш.
+_EMPTY_TTL = 300.0
+_empty_cache: dict = {'at': 0.0, 'ids': frozenset()}
+
+
+def compute_empty_ids(rows, nonempty_leaf_ids) -> frozenset:
+    """rows: [(id, parent_id)]; nonempty_leaf_ids — категории, где лежит хотя
+    бы один видимый товар. Непустая категория делает непустыми всех предков."""
+    parent = {cid: pid for cid, pid in rows}
+    nonempty: set[int] = set()
+    for cid in nonempty_leaf_ids:
+        guard = 0
+        while cid is not None and cid not in nonempty and guard < 64:
+            nonempty.add(cid)
+            cid = parent.get(cid)
+            guard += 1
+    return frozenset(cid for cid, _ in rows if cid not in nonempty)
+
+
+def empty_category_ids(force: bool = False) -> frozenset:
+    """id категорий без видимых товаров в поддереве. Кэш 5 мин на процесс.
+    is_draft не учитываем — страница категории показывает гостю все видимые."""
+    now = time.monotonic()
+    if not force and now - _empty_cache['at'] < _EMPTY_TTL:
+        return _empty_cache['ids']
+    rows = db.session.query(Category.id, Category.parent_id).all()
+    leaf = [cid for (cid,) in db.session.query(Product.category_id)
+            .filter(Product.is_visible.is_(True), Product.category_id.isnot(None))
+            .distinct().all()]
+    ids = compute_empty_ids(rows, leaf)
+    _empty_cache['at'] = now
+    _empty_cache['ids'] = ids
+    return ids
+
+
+def public_hidden_category_ids() -> frozenset:
+    """Что не показываем гостю и Google: выключенные + пустые."""
+    return hidden_category_ids() | empty_category_ids()
 
 
 def descendant_ids(root_id: int) -> list[int]:
