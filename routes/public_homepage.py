@@ -910,6 +910,20 @@ def get_category_with_children_and_products(slug):
         'is_empty': c.id in empty_cats,
     } for c in child_categories
         if show_hidden or (c.id not in hidden_cats and c.id not in empty_cats)]
+    # Число товаров в каждой подкатегории вместе с её вложенными — для плиток
+    if children_data:
+        from services.visibility import descendant_ids
+        sub_ids = {ch['id']: descendant_ids(ch['id']) for ch in children_data}
+        all_ids = [i for ids in sub_ids.values() for i in ids]
+        cnt_q = db.session.query(Product.category_id, func.count(Product.id))             .filter(Product.category_id.in_(all_ids))
+        if not show_hidden:
+            cnt_q = cnt_q.filter(Product.is_visible == True)
+        per_cat = dict(cnt_q.group_by(Product.category_id).all())
+        for ch in children_data:
+            ch['product_count'] = sum(per_cat.get(i, 0) for i in sub_ids[ch['id']])
+        # порядок — как в дереве (order), а не как вернула база
+        order = {c.id: (c.order or 0, c.name) for c in child_categories}
+        children_data.sort(key=lambda ch: order.get(ch['id'], (0, '')))
 
     # ✅ ПАГИНАЦИЯ: Получаем параметры пагинации и фильтрации
     page = request.args.get('page', default=1, type=int) or 1
