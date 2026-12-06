@@ -170,14 +170,26 @@ def build_facets(base_query, f: dict, with_categories: bool = False) -> dict:
                  .with_entities(Category.id, Category.name, Category.parent_id, func.count(Product.id))
                  .group_by(Category.id, Category.name, Category.parent_id)
                  .order_by(func.count(Product.id).desc(), Category.name).all())
-        # Третий уровень («Низкотемпературные») без родителя непонятен —
-        # отдаём имя родителя, если сам родитель не раздел верхнего уровня.
-        parents = {c.id: (c.name, c.parent_id) for c in Category.query.filter(
-            Category.id.in_({r[2] for r in crows if r[2]})).all()} if crows else {}
-        out['categories'] = [{
-            'id': r[0], 'name': r[1], 'count': r[3],
-            'parent_name': parents[r[2]][0] if r[2] in parents and parents[r[2]][1] else None,
-        } for r in crows]
+        # Для дерева на фронте: путь предков от корня (раздел → категория).
+        tree = {c.id: (c.name, c.parent_id) for c in
+                db.session.query(Category.id, Category.name, Category.parent_id).all()}
+
+        def ancestors(cid):
+            out_path, cur, guard = [], tree.get(cid, (None, None))[1], 0
+            while cur is not None and cur in tree and guard < 10:
+                out_path.insert(0, {'id': cur, 'name': tree[cur][0]})
+                cur = tree[cur][1]
+                guard += 1
+            return out_path
+
+        out['categories'] = []
+        for r in crows:
+            path = ancestors(r[0])
+            out['categories'].append({
+                'id': r[0], 'name': r[1], 'count': r[3], 'path': path,
+                # третий уровень без родителя непонятен («Низкотемпературные»)
+                'parent_name': path[-1]['name'] if len(path) >= 2 else None,
+            })
         cats = f.get('category_ids') or ([crows[0][0]] if len(crows) == 1 else [])
         if len(cats) == 1:
             out['characteristics'] = _char_facets(base_query.filter(Product.category_id == cats[0]), f)
