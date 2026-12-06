@@ -7,7 +7,7 @@ from flask import Blueprint, request, jsonify, current_app
 from flask_jwt_extended import verify_jwt_in_request, get_jwt
 import logging
 from sqlalchemy.orm import joinedload
-from sqlalchemy import func
+from sqlalchemy import func, case
 from utils.brand_name import normalize_brand_name
 from services.availability import availability_for, prefetch_delivery_rows
 from extensions import db
@@ -1843,18 +1843,37 @@ def get_products_by_brand_detailed(brand_name):
         per_page = request.args.get('per_page', default=20, type=int) or 20
         per_page = max(1, min(per_page, 100))
 
-        # ✅ ОПТИМИЗАЦИЯ: Загружаем товары с relationships
-        query = Product.query.options(
-            joinedload(Product.brand_info),
-            joinedload(Product.status_info),
-            joinedload(Product.category)
-        ).filter(
+        # Базовый набор — товары бренда; от него считаются и список, и
+        # счётчики фильтров (как на странице категории, п.210–211).
+        base_query = Product.query.filter(
             Product.brand_id == brand_obj.id,
             Product.is_draft == False
         )
         if not show_hidden:
-            query = query.filter(Product.is_visible == True)
-        query = query.order_by(Product.id.desc())
+            base_query = base_query.filter(Product.is_visible == True)
+        search_q = (request.args.get('search') or '').strip()
+        if search_q:
+            base_query = base_query.filter(Product.name.ilike(f'%{search_q}%'))
+        from services.category_filters import parse_filters, apply_filters, build_facets
+        filters = parse_filters(request.args)
+        with_facets = request.args.get('with_facets', '').strip() in ('1', 'true', 'yes')
+
+        query = apply_filters(base_query, filters).options(
+            joinedload(Product.brand_info),
+            joinedload(Product.status_info),
+            joinedload(Product.category)
+        )
+        sort_by = request.args.get('sort', '')
+        # Цена 0 = «по запросу» — в конец при сортировке по цене
+        _no_price = case((func.coalesce(Product.price, 0) <= 0, 1), else_=0)
+        if sort_by == 'price_asc':
+            query = query.order_by(_no_price, Product.price.asc())
+        elif sort_by == 'price_desc':
+            query = query.order_by(_no_price, Product.price.desc())
+        elif sort_by == 'name':
+            query = query.order_by(Product.name.asc())
+        else:
+            query = query.order_by(Product.id.desc())
 
         total_count = query.count()
         total_pages = math.ceil(total_count / per_page) if total_count else 0
@@ -1959,7 +1978,8 @@ def get_products_by_brand_detailed(brand_name):
             'total_count': total_count,
             'page': page,
             'per_page': per_page,
-            'total_pages': total_pages
+            'total_pages': total_pages,
+            **({'facets': build_facets(base_query, filters, with_categories=True)} if with_facets else {}),
         })
     except Exception as e:
         logger.error(f"Error getting detailed products by brand {brand_name}: {str(e)}")

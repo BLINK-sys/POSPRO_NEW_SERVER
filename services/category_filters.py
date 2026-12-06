@@ -65,6 +65,11 @@ def parse_filters(args) -> dict:
         part = part.strip()
         if part.isdigit():
             brand_ids.append(int(part))
+    category_ids = []
+    for part in (args.get('category_ids') or '').split(','):
+        part = part.strip()
+        if part.isdigit():
+            category_ids.append(int(part))
     stock = args.get('stock')
     chars = {str(k): [str(v) for v in vals] for k, vals in _json('ch').items()
              if isinstance(vals, list) and vals}
@@ -78,6 +83,7 @@ def parse_filters(args) -> dict:
         'pmin': args.get('pmin', type=float),
         'pmax': args.get('pmax', type=float),
         'brand_ids': brand_ids,
+        'category_ids': category_ids,   # страница бренда
         'stock': stock if stock in ('in', 'order') else None,
         'chars': chars,
         'ranges': ranges,
@@ -86,6 +92,7 @@ def parse_filters(args) -> dict:
 
 def has_filters(f: dict) -> bool:
     return bool(f['pmin'] is not None or f['pmax'] is not None or f['brand_ids'] or f['stock']
+                or f.get('category_ids')
                 or f['chars'] or f['ranges'])
 
 
@@ -111,6 +118,8 @@ def apply_filters(query, f: dict, skip: Optional[str] = None):
             query = query.filter(Product.price <= f['pmax'])
     if skip != 'brand' and f['brand_ids']:
         query = query.filter(Product.brand_id.in_(f['brand_ids']))
+    if skip != 'category' and f.get('category_ids'):
+        query = query.filter(Product.category_id.in_(f['category_ids']))
     if skip != 'stock' and f['stock']:
         query = query.filter(Product.quantity > 0) if f['stock'] == 'in' else \
             query.filter(func.coalesce(Product.quantity, 0) <= 0)
@@ -129,8 +138,11 @@ def _ids(query):
     return query.with_entities(Product.id).order_by(None)
 
 
-def build_facets(base_query, f: dict) -> dict:
-    """base_query — товары категории (видимость уже учтена), без фильтров."""
+def build_facets(base_query, f: dict, with_categories: bool = False) -> dict:
+    """base_query — товары категории/бренда (видимость уже учтена), без фильтров.
+    with_categories — страница бренда: счётчики по категориям, а
+    характеристики — только когда товары сведены к одной категории (общий
+    набор характеристик у столов, витрин и ванн одного бренда бессмыслен)."""
     # Цена — без ценового фильтра
     pr = apply_filters(base_query, f, skip='price').with_entities(
         func.min(Product.price), func.max(Product.price)).order_by(None).first()
@@ -144,13 +156,27 @@ def build_facets(base_query, f: dict) -> dict:
         func.count(case((Product.quantity > 0, 1))),
         func.count(case((func.coalesce(Product.quantity, 0) <= 0, 1))),
     ).order_by(None).first()
-    return {
+    out = {
         'price_min': float(pr[0]) if pr and pr[0] is not None else 0,
         'price_max': float(pr[1]) if pr and pr[1] is not None else 0,
         'brands': [{'id': r[0], 'name': r[1], 'count': r[2]} for r in brows],
         'stock': {'in': int(sq[0] or 0), 'order': int(sq[1] or 0)} if sq else {'in': 0, 'order': 0},
-        'characteristics': _char_facets(base_query, f),
+        'characteristics': [],
     }
+    if with_categories:
+        from models.category import Category
+        crows = (apply_filters(base_query, f, skip='category')
+                 .join(Category, Category.id == Product.category_id)
+                 .with_entities(Category.id, Category.name, func.count(Product.id))
+                 .group_by(Category.id, Category.name)
+                 .order_by(func.count(Product.id).desc(), Category.name).all())
+        out['categories'] = [{'id': r[0], 'name': r[1], 'count': r[2]} for r in crows]
+        cats = f.get('category_ids') or ([crows[0][0]] if len(crows) == 1 else [])
+        if len(cats) == 1:
+            out['characteristics'] = _char_facets(base_query.filter(Product.category_id == cats[0]), f)
+    else:
+        out['characteristics'] = _char_facets(base_query, f)
+    return out
 
 
 def _sort_values(vals):

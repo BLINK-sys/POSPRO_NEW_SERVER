@@ -1,6 +1,6 @@
 from flask import Blueprint, jsonify, request
 from flask_jwt_extended import verify_jwt_in_request, get_jwt
-from sqlalchemy import func
+from sqlalchemy import func, case
 from sqlalchemy.orm import joinedload
 import math
 
@@ -974,9 +974,10 @@ def get_category_with_children_and_products(slug):
     if sort_by == 'name':
         query = query.order_by(Product.name.asc())
     elif sort_by == 'price_asc':
-        query = query.order_by(Product.price.asc())
+        # Цена 0 = «по запросу» — в конец при сортировке по цене
+        query = query.order_by(case((func.coalesce(Product.price, 0) <= 0, 1), else_=0), Product.price.asc())
     elif sort_by == 'price_desc':
-        query = query.order_by(Product.price.desc())
+        query = query.order_by(case((func.coalesce(Product.price, 0) <= 0, 1), else_=0), Product.price.desc())
     else:
         query = query.order_by(Product.name.asc())
     
