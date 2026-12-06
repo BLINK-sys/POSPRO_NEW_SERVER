@@ -55,6 +55,11 @@ SKIP = {
 _NUM = re.compile(r'^\s*-?\d+(?:[.,]\d+)?\s*$')
 _DIMS = re.compile(r'(\d+(?:[.,]\d+)?)\s*[хxXХ×*]\s*(\d+(?:[.,]\d+)?)\s*[хxXХ×*]\s*(\d+(?:[.,]\d+)?)')
 _VOLT = {'230': '220', '240': '220', '400': '380', '415': '380'}
+_THOUSANDS = re.compile(r'^\d{1,3}(?: \d{3})+(?:[.,]\d+)?$')
+_CODES = re.compile(r'(?<![A-Za-zА-Яа-я])(gn|en)(?=\s?\d)', re.I)
+_YES = {'есть': 'Да', 'имеется': 'Да', 'отсутствует': 'Нет'}
+# «0», «-» в нечисловых характеристиках — это «нет данных», а не значение
+EMPTY_VALUES = {'0', '-', '—', 'нет данных', 'н/д'}
 
 
 def _num(s) -> Optional[float]:
@@ -75,7 +80,9 @@ def _cap(s: str) -> str:
     # ВЕСЬ КАПСОМ (Equip) → обычный регистр, но не коды вроде «GN 1/1», «R290»
     if s.isupper() and len(s) > 3 and not re.search(r'\d', s):
         s = s.lower()
-    return s[0].upper() + s[1:]
+    s = s[0].upper() + s[1:]
+    s = _CODES.sub(lambda m: m.group(1).upper(), s)   # gn1/1 → GN1/1, en60x40 → EN60x40
+    return _YES.get(s.lower(), s)
 
 
 def normalize(chars: Iterable[tuple[str, str]]) -> list[tuple[str, str, Optional[float]]]:
@@ -87,6 +94,7 @@ def normalize(chars: Iterable[tuple[str, str]]) -> list[tuple[str, str, Optional
     out: dict[tuple[str, str], Optional[float]] = {}
 
     def put(key: str, value: str, numeric: bool = False):
+        value = _THOUSANDS.sub(lambda m: m.group(0).replace(' ', ''), value.strip())  # «1 200» → «1200»
         n = _num(value) if numeric or _NUM.match(value) else None
         if numeric and n is None:
             return

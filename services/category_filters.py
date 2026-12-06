@@ -212,6 +212,10 @@ def _char_facets(base_query, f: dict) -> list:
             rows = (cq.with_entities(PFV.value, func.count(func.distinct(PFV.product_id)))
                     .group_by(PFV.value).all())
             counts = {v: c for v, c in rows if (v or '').strip()}
+            # У текстовой характеристики «0» / «-» — это «нет данных», не значение
+            if any(_to_float(v) is None for v in counts):
+                from services.filter_values import EMPTY_VALUES
+                counts = {v: c for v, c in counts.items() if v.strip().lower() not in EMPTY_VALUES}
             for v in f['chars'].get(key, []):
                 counts.setdefault(v, 0)
             if len(counts) < 2 and key not in f['chars']:
