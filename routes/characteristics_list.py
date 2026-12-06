@@ -164,6 +164,12 @@ def update_characteristic(characteristic_id):
             characteristic.unit_of_measurement = data['unit_of_measurement'].strip() if data['unit_of_measurement'] else ''
         
         db.session.commit()
+        # Название в справочнике — это ключ фильтров каталога: пересобрать
+        # значения фильтров у всех товаров с этой характеристикой.
+        from models.characteristic import ProductCharacteristic as _PC
+        from services.filter_values import safe_rebuild
+        safe_rebuild([pid for (pid,) in db.session.query(_PC.product_id).filter(
+            _PC.key == str(characteristic_id)).distinct().all()])
         
         return jsonify({
             'success': True,

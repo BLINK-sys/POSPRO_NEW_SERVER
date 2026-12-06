@@ -921,30 +921,31 @@ def get_category_with_children_and_products(slug):
     brand_filter = request.args.get('brand', default=None, type=str)
     sort_by = request.args.get('sort', default='name', type=str)
 
-    # ✅ ОПТИМИЗАЦИЯ: Базовый запрос с relationships
-    query = Product.query.options(
-        joinedload(Product.brand_info),
-        joinedload(Product.status_info),
-        joinedload(Product.category)
-    ).filter_by(category_id=category.id)
+    # Базовый набор: товары категории (+ видимость и строка поиска) —
+    # от него считаются и список, и счётчики фильтров.
+    base_query = Product.query.filter(Product.category_id == category.id)
     if not show_hidden:
-        query = query.filter(Product.is_visible == True)
-
-    # Применяем фильтр по поиску
+        base_query = base_query.filter(Product.is_visible == True)
     if search_query:
-        query = query.filter(
-            Product.name.ilike(f'%{search_query}%')
-        )
-    
-    # Применяем фильтр по бренду
-    if brand_filter and brand_filter != 'all':
-        # Пытаемся найти бренд по имени
-        # Нормализуем входящее имя бренда (?brand=KAYMAN → Kayman) и
-        # ищем case-insensitive, чтобы фильтр работал независимо от регистра.
+        base_query = base_query.filter(Product.name.ilike(f'%{search_query}%'))
+
+    # Фильтры (п.210–211): цена, бренды, наличие, характеристики —
+    # services/category_filters.py. Старый ?brand=<имя> (мобильная
+    # страница) превращается в brand_ids.
+    from services.category_filters import parse_filters, apply_filters, build_facets
+    filters = parse_filters(request.args)
+    if brand_filter and brand_filter != 'all' and not filters['brand_ids']:
         _brand_norm = normalize_brand_name(brand_filter)
         brand_obj = Brand.query.filter(func.lower(Brand.name) == _brand_norm.lower()).first()
         if brand_obj:
-            query = query.filter(Product.brand_id == brand_obj.id)
+            filters['brand_ids'] = [brand_obj.id]
+    with_facets = request.args.get('with_facets', '').strip() in ('1', 'true', 'yes')
+
+    query = apply_filters(base_query, filters).options(
+        joinedload(Product.brand_info),
+        joinedload(Product.status_info),
+        joinedload(Product.category)
+    )
     
     # Применяем сортировку
     if sort_by == 'name':
@@ -1077,6 +1078,7 @@ def get_category_with_children_and_products(slug):
         'children': children_data,
         'products': products_data,
         'brands': brands_data,
+        **({'facets': build_facets(base_query, filters)} if with_facets else {}),
         'pagination': {
             'page': page,
             'per_page': per_page,

@@ -2,6 +2,7 @@ from flask import Blueprint, request, jsonify
 from extensions import db
 from models.characteristic import ProductCharacteristic
 from models.characteristics_list import CharacteristicsList
+from services.filter_values import safe_rebuild
 
 characteristics_bp = Blueprint('characteristics', __name__)
 
@@ -45,6 +46,7 @@ def add_characteristic(product_id):
     )
     db.session.add(char)
     db.session.commit()
+    safe_rebuild([product_id])
     return jsonify({'message': 'Characteristic added'}), 201
 
 
@@ -116,6 +118,7 @@ def add_characteristics_bulk_by_key(product_id):
         })
 
     db.session.commit()
+    safe_rebuild([product_id])
     return jsonify({'success': True, 'added': added}), 201
 
 
@@ -127,14 +130,17 @@ def update_characteristic(char_id):
     char.value = data['value']
     char.sort_order = data.get('sort_order', char.sort_order)
     db.session.commit()
+    safe_rebuild([char.product_id])
     return jsonify({'message': 'Characteristic updated'})
 
 
 @characteristics_bp.route('/<int:char_id>', methods=['DELETE'])
 def delete_characteristic(char_id):
     char = ProductCharacteristic.query.get_or_404(char_id)
+    pid = char.product_id
     db.session.delete(char)
     db.session.commit()
+    safe_rebuild([pid])
     return jsonify({'message': 'Characteristic deleted'})
 
 

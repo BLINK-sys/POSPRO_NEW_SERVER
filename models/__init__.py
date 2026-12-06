@@ -32,6 +32,7 @@ from .integration import IntegrationSettings, IntegrationRun, IntegrationCommand
 from .collector import CollectorTask, CollectorFile, CollectorCommand, CollectorWorker
 from .category_alias import CategoryAlias
 from .category_path_alias import CategoryPathAlias
+from .product_filter_value import ProductFilterValue
 from .section_card import SectionCard, SectionCardCategory
 from .customer_activity import CustomerActivity
 
