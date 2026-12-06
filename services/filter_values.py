@@ -94,7 +94,8 @@ def normalize(chars: Iterable[tuple[str, str]]) -> list[tuple[str, str, Optional
     out: dict[tuple[str, str], Optional[float]] = {}
 
     def put(key: str, value: str, numeric: bool = False):
-        value = _THOUSANDS.sub(lambda m: m.group(0).replace(' ', ''), value.strip())  # «1 200» → «1200»
+        value = re.sub(r'\s+', ' ', value.strip())   # в т.ч. неразрывные пробелы
+        value = _THOUSANDS.sub(lambda m: m.group(0).replace(' ', ''), value)  # «1 200» → «1200»
         n = _num(value) if numeric or _NUM.match(value) else None
         if numeric and n is None:
             return
