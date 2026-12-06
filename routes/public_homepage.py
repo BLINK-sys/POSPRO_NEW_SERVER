@@ -91,7 +91,7 @@ def get_sitemap_slugs():
     redirected = {src for (src,) in db.session.query(UrlRedirect.source).filter(
         UrlRedirect.source.like('/product/%')
         | (UrlRedirect.source.like('/category/%')
-           & UrlRedirect.reason.notin_(('category_delete', 'category_merge')))).all()}
+           & UrlRedirect.reason.notin_(('category_delete', 'category_merge', 'new_tree')))).all()}
     if redirected:
         product_slugs = [s for s in product_slugs if f'/product/{s}/' not in redirected]
         category_slugs = [s for s in category_slugs if f'/category/{s}/' not in redirected]

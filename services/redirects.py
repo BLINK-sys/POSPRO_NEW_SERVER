@@ -145,7 +145,7 @@ def _build_raw_map() -> dict:
     live_cat_paths = {category_path(s) for s in slug.values() if s}
     for src, tgt, code, reason in db.session.query(UrlRedirect.source, UrlRedirect.target,
                                                    UrlRedirect.code, UrlRedirect.reason).all():
-        if reason in ('category_delete', 'category_merge') and src in live_cat_paths:
+        if reason in ('category_delete', 'category_merge', 'new_tree') and src in live_cat_paths:
             continue
         items[src] = [tgt, int(code or 301), 't']
     return items

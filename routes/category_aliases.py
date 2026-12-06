@@ -190,56 +190,12 @@ def _merge_categories_impl(source_id, target_id):
         tgt.image_url = src.image_url
         src.image_url = None
 
-    products_moved = db.session.execute(
-        text('UPDATE product SET category_id = :t WHERE category_id = :s'),
-        {'t': target_id, 's': source_id},
-    ).rowcount or 0
-
-    aliases_relinked = db.session.execute(
-        text('UPDATE category_alias SET category_id = :t WHERE category_id = :s'),
-        {'t': target_id, 's': source_id},
-    ).rowcount or 0
-
-    # Алиасы, у которых parent = source, теперь parent = target
-    db.session.execute(
-        text('UPDATE category_alias SET parent_id = :t WHERE parent_id = :s'),
-        {'t': target_id, 's': source_id},
-    )
-
-    # Дети source становятся детьми target
-    db.session.execute(
-        text('UPDATE category SET parent_id = :t WHERE parent_id = :s'),
-        {'t': target_id, 's': source_id},
-    )
-
-    # header_menu_items.category_id (перенос, не потеря)
-    db.session.execute(
-        text('UPDATE header_menu_items SET category_id = :t WHERE category_id = :s'),
-        {'t': target_id, 's': source_id},
-    )
-
-    # homepage_categories.category_id (без FK-constraint)
-    db.session.execute(
-        text('UPDATE homepage_categories SET category_id = :t WHERE category_id = :s'),
-        {'t': target_id, 's': source_id},
-    )
-
-    # search_page_categories имеет UNIQUE(category_id) — если target уже там,
-    # source-запись удаляем; иначе перепривязываем.
-    tgt_has_sp = db.session.execute(
-        text('SELECT 1 FROM search_page_categories WHERE category_id = :t LIMIT 1'),
-        {'t': target_id},
-    ).first()
-    if tgt_has_sp:
-        db.session.execute(
-            text('DELETE FROM search_page_categories WHERE category_id = :s'),
-            {'s': source_id},
-        )
-    else:
-        db.session.execute(
-            text('UPDATE search_page_categories SET category_id = :t WHERE category_id = :s'),
-            {'t': target_id, 's': source_id},
-        )
+    # Всё, что ссылается на source (товары, дети, алиасы, пути поставщиков,
+    # шапка, главная, разделы, страница поиска) → target
+    from services.category_merge import move_category_refs
+    refs = move_category_refs([source_id], target_id)
+    products_moved = refs['products_moved']
+    aliases_relinked = refs['aliases_relinked']
 
     # Старый адрес слитой категории → 301 на target (services/redirects)
     from services.redirects import category_path, redirect_categories
@@ -423,25 +379,9 @@ def list_new_categories():
 
 
 def _relink_aliases_into(target_id, subtree_ids):
-    """Перевесить алиасы ветки на target, не нарушая UNIQUE(source,parent,name)."""
-    existing = {(a.source, a.parent_id, (a.alias_name or '').lower())
-                for a in CategoryAlias.query.filter(CategoryAlias.parent_id == target_id).all()}
-    moved = 0
-    rows = CategoryAlias.query.filter(
-        (CategoryAlias.category_id.in_(subtree_ids)) | (CategoryAlias.parent_id.in_(subtree_ids))
-    ).all()
-    for a in rows:
-        if a.category_id in subtree_ids:
-            a.category_id = target_id
-        if a.parent_id in subtree_ids:
-            key = (a.source, target_id, (a.alias_name or '').lower())
-            if key in existing:
-                db.session.delete(a)
-                continue
-            a.parent_id = target_id
-            existing.add(key)
-        moved += 1
-    return moved
+    """Совместимость: см. services.category_merge.relink_aliases_into."""
+    from services.category_merge import relink_aliases_into
+    return relink_aliases_into(target_id, set(subtree_ids))
 
 
 @category_aliases_bp.route('/categories/<int:category_id>/merge-into', methods=['POST'])
@@ -477,19 +417,10 @@ def merge_new_category_into(category_id):
         else:
             if not tgt.image_url and src.image_url:
                 tgt.image_url = src.image_url
-            products_moved = db.session.execute(
-                text('UPDATE product SET category_id = :t WHERE category_id = ANY(:ids)'),
-                {'t': tgt.id, 'ids': subtree},
-            ).rowcount or 0
-            aliases = _relink_aliases_into(tgt.id, set(subtree))
-            for tbl in ('header_menu_items', 'homepage_categories'):
-                db.session.execute(
-                    text(f'UPDATE {tbl} SET category_id = :t WHERE category_id = ANY(:ids)'),
-                    {'t': tgt.id, 'ids': subtree},
-                )
-            db.session.execute(text('DELETE FROM search_page_categories WHERE category_id = ANY(:ids)'),
-                               {'ids': subtree})
-            db.session.flush()
+            from services.category_merge import move_category_refs
+            refs = move_category_refs(subtree, tgt.id, move_children=False)
+            products_moved = refs['products_moved']
+            aliases = refs['aliases_relinked']
             # Адреса всей ветки → 301 на target
             from services.redirects import category_path, redirect_categories
             from services.visibility import current_staff_user_id
@@ -553,6 +484,97 @@ def resolve_preview():
     from services.category_resolver import preview_resolve_path
     out = [{'path': p, **preview_resolve_path(data.get('source'), p)} for p in paths if isinstance(p, list)]
     return jsonify({'success': True, 'results': out})
+
+
+def _valid_source_paths(data, limit=2000):
+    source = (data.get('source') or '').strip()
+    paths = data.get('paths') or []
+    if source not in ('bio', 'equip'):
+        return None, None, 'source: bio или equip'
+    if not isinstance(paths, list) or len(paths) > limit:
+        return None, None, f'paths: список до {limit} путей'
+    paths = [p for p in paths if isinstance(p, list) and any((x or '').strip() for x in p)]
+    return source, paths, None
+
+
+@category_aliases_bp.route('/categories/resolve-path', methods=['POST'])
+@jwt_required()
+def resolve_path_batch():
+    """Воркеры BIO/Equip: id нашей категории для каждого пути поставщика.
+
+    Body: {source: 'bio'|'equip', paths: [["Родитель", "Дочка"], ...]} (до 2000).
+    Тот же резолвер, что при создании товара: полный путь → category_path_alias,
+    иначе по уровням; чего нет — создаётся СКРЫТОЙ новой категорией (вкладка
+    «Новые категории»). Заменяет старое создание категорий воркерами по паре
+    «имя + родитель» (POST /categories/with-image), которое после перестройки
+    дерева плодило бы видимые копии старых веток.
+    Ответ: {results: [{path, category_id, is_new}]}.
+    """
+    if not _check_admin():
+        return jsonify({'error': 'Доступ запрещён'}), 403
+    source, paths, err = _valid_source_paths(request.json or {})
+    if err:
+        return jsonify({'error': err}), 400
+    from services.category_resolver import resolve_category_path
+    out = []
+    try:
+        for p in paths:
+            cid = resolve_category_path(source, p)
+            out.append({'path': p, 'category_id': cid})
+        new_ids = {cid for (cid,) in db.session.query(Category.id).filter(
+            Category.id.in_({o['category_id'] for o in out}), Category.is_new.is_(True)).all()} if out else set()
+        for o in out:
+            o['is_new'] = o['category_id'] in new_ids
+        db.session.commit()
+    except Exception as e:  # noqa: BLE001
+        db.session.rollback()
+        return jsonify({'error': f'Ошибка резолва: {e}'}), 500
+    return jsonify({'success': True, 'results': out})
+
+
+@category_aliases_bp.route('/categories/path-aliases/seed', methods=['POST'])
+@jwt_required()
+def seed_path_aliases():
+    """Разово: запомнить полные пути поставщика для уже существующих связей.
+
+    Body: {source, paths, dry_run}. Каждый путь проходит пробный резолв
+    (без создания категорий); если весь путь ложится в существующие
+    категории — пишем category_path_alias. Пути, которых у нас нет,
+    пропускаем — их создаст обычная синхронизация (скрытыми).
+    Ответ: {stored, already, unresolved: [...], fuzzy: N}.
+    """
+    if not _check_admin():
+        return jsonify({'error': 'Доступ запрещён'}), 403
+    data = request.json or {}
+    source, paths, err = _valid_source_paths(data)
+    if err:
+        return jsonify({'error': err}), 400
+    dry_run = bool(data.get('dry_run'))
+    from services.category_resolver import preview_resolve_path, remember_path_alias
+    stored = already = fuzzy = 0
+    unresolved = []
+    try:
+        for p in paths:
+            r = preview_resolve_path(source, p)
+            if r.get('status') != 'ok':
+                unresolved.append(p)
+                continue
+            if r.get('via') == 'path':
+                already += 1
+                continue
+            fuzzy += 1 if r.get('fuzzy') else 0
+            if not dry_run:
+                remember_path_alias(source, p, r['category_id'])
+            stored += 1
+        if dry_run:
+            db.session.rollback()
+        else:
+            db.session.commit()
+    except Exception as e:  # noqa: BLE001
+        db.session.rollback()
+        return jsonify({'error': f'Ошибка: {e}'}), 500
+    return jsonify({'success': True, 'stored': stored, 'already': already,
+                    'fuzzy': fuzzy, 'unresolved': unresolved, 'dry_run': dry_run})
 
 
 # ============ Похожие категории (fuzzy pairs) ============

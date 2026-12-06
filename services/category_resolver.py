@@ -220,11 +220,57 @@ def _resolve_one(source: Optional[str], parent_id: Optional[int], raw_name: str)
     return new_cat.id
 
 
+def find_path_alias(source: Optional[str], path: Iterable[str]) -> Optional[int]:
+    """category_id по полному пути поставщика (category_path_alias) или None."""
+    if not source:
+        return None
+    from models.category_path_alias import CategoryPathAlias, make_path_key
+    key = make_path_key(path)
+    if not key:
+        return None
+    row = CategoryPathAlias.query.filter_by(source=source, path_key=key).first()
+    return row.category_id if row is not None else None
+
+
+def remember_path_alias(source: Optional[str], path: Iterable[str], category_id: int) -> None:
+    """Запомнить «полный путь → категория» (upsert). Не коммитит."""
+    if not source or not category_id:
+        return
+    from models.category_path_alias import CategoryPathAlias, make_path_key
+    key = make_path_key(path)
+    if not key:
+        return
+    row = CategoryPathAlias.query.filter_by(source=source, path_key=key).first()
+    if row is None:
+        db.session.add(CategoryPathAlias(source=source, path_key=key, category_id=category_id))
+    elif row.category_id != category_id:
+        row.category_id = category_id
+    db.session.flush()
+
+
+def repoint_path_aliases(source_ids: Iterable[int], target_id: int) -> int:
+    """Слияние/удаление категорий: пути, ведущие в source_ids, → target_id."""
+    from models.category_path_alias import CategoryPathAlias
+    ids = [int(i) for i in source_ids if i]
+    if not ids:
+        return 0
+    return CategoryPathAlias.query.filter(CategoryPathAlias.category_id.in_(ids)) \
+        .update({CategoryPathAlias.category_id: target_id}, synchronize_session=False) or 0
+
+
 def resolve_category_path(source: Optional[str], path: Iterable[str]) -> int:
     """
     Резолвит цепочку имён категорий от корня до листа в id листовой
-    категории. Каждый уровень идёт через `_resolve_one` с parent_id
-    предыдущего уровня. Пустые элементы пропускаются.
+    категории.
+
+    1) Полный путь поставщика (category_path_alias) — устойчив к
+       перестройке нашего дерева и различает одинаковые имена в разных
+       ветках поставщика.
+    2) Иначе — по уровням через `_resolve_one` с parent_id предыдущего
+       уровня (category_alias / имя / fuzzy / новая скрытая категория).
+       Результат запоминается как полный путь: следующий раз — шаг 1, а
+       когда менеджер сольёт новую категорию в существующую, слияние
+       перевесит путь и туда.
 
     Пример:
         resolve_category_path('bio', ['Оборудование', 'Тепловое', 'Пароконвектоматы'])
@@ -232,16 +278,21 @@ def resolve_category_path(source: Optional[str], path: Iterable[str]) -> int:
     Возвращает category_id последнего уровня. Не коммитит — вызывающий
     код (обычно create_product) сам делает db.session.commit().
     """
+    names = [(n or '').strip() for n in path]
+    names = [n for n in names if n]
+    if not names:
+        raise ValueError('resolve_category_path: пустой путь категории')
+
+    hit = find_path_alias(source, names)
+    if hit is not None:
+        return hit
+
     parent_id: Optional[int] = None
     last_id: Optional[int] = None
-    for raw_name in path:
-        name = (raw_name or '').strip()
-        if not name:
-            continue
+    for name in names:
         last_id = _resolve_one(source, parent_id, name)
         parent_id = last_id
-    if last_id is None:
-        raise ValueError('resolve_category_path: пустой путь категории')
+    remember_path_alias(source, names, last_id)
     return last_id
 
 
@@ -257,6 +308,9 @@ def preview_resolve_path(source: Optional[str], path: Iterable[str]) -> dict:
     fuzzy_hit = False
     names = [(n or '').strip() for n in path]
     names = [n for n in names if n]
+    hit = find_path_alias(source, names)
+    if hit is not None:
+        return {'status': 'ok', 'category_id': hit, 'fuzzy': False, 'via': 'path'}
     for i, raw in enumerate(names):
         alias = _find_alias(source, parent_id, raw)
         if alias is None and source is not None:

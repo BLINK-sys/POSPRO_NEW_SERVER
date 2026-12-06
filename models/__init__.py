@@ -31,6 +31,7 @@ from .search_page import SearchPageSettings, SearchPageCategory, SearchPageBrand
 from .integration import IntegrationSettings, IntegrationRun, IntegrationCommand
 from .collector import CollectorTask, CollectorFile, CollectorCommand, CollectorWorker
 from .category_alias import CategoryAlias
+from .category_path_alias import CategoryPathAlias
 from .section_card import SectionCard, SectionCardCategory
 from .customer_activity import CustomerActivity
 
