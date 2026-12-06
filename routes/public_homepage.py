@@ -926,6 +926,15 @@ def get_category_with_children_and_products(slug):
     base_query = Product.query.filter(Product.category_id == category.id)
     if not show_hidden:
         base_query = base_query.filter(Product.is_visible == True)
+    # Родительская категория без своих товаров (разделы нового дерева) —
+    # показываем товары всех вложенных категорий, фильтры считаются по ним же.
+    includes_subcategories = False
+    if child_categories and not base_query.with_entities(Product.id).first():
+        from services.visibility import descendant_ids
+        base_query = Product.query.filter(Product.category_id.in_(descendant_ids(category.id)))
+        if not show_hidden:
+            base_query = base_query.filter(Product.is_visible == True)
+        includes_subcategories = True
     if search_query:
         base_query = base_query.filter(Product.name.ilike(f'%{search_query}%'))
 
@@ -991,9 +1000,7 @@ def get_category_with_children_and_products(slug):
     
     # ✅ ОПТИМИЗАЦИЯ: Для получения всех уникальных брендов категории делаем отдельный запрос
     # (не только из товаров на текущей странице, а из всех товаров категории)
-    brands_query = Product.query.filter_by(category_id=category.id)
-    if not show_hidden:
-        brands_query = brands_query.filter(Product.is_visible == True)
+    brands_query = base_query
     all_category_products = brands_query.with_entities(Product.brand_id).distinct().all()
     
     brand_ids = [p.brand_id for p in all_category_products if p.brand_id]
@@ -1051,8 +1058,13 @@ def get_category_with_children_and_products(slug):
             # Категория товара — для сравнения (compare-context на фронте
             # проверяет одну ли категорию у выбранных). Без этих полей
             # cross-category защита давала false-positive.
-            'category_id': category.id,
+            # В ленте раздела (товары подкатегорий) — собственная категория товара.
+            'category_id': p.category_id if includes_subcategories else category.id,
             'category': {
+                'id': p.category.id,
+                'name': p.category.name,
+                'slug': p.category.slug,
+            } if includes_subcategories and p.category else {
                 'id': category.id,
                 'name': category.name,
                 'slug': category.slug,
@@ -1074,6 +1086,8 @@ def get_category_with_children_and_products(slug):
             'is_hidden': category_hidden,
             # Пустая (п.201): страница открывается, но фронт ставит noindex
             'is_empty': category.id in empty_cats,
+            # Своих товаров нет — в списке товары всех подкатегорий
+            'includes_subcategories': includes_subcategories,
         },
         'children': children_data,
         'products': products_data,
