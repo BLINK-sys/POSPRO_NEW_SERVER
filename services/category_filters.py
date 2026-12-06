@@ -167,10 +167,17 @@ def build_facets(base_query, f: dict, with_categories: bool = False) -> dict:
         from models.category import Category
         crows = (apply_filters(base_query, f, skip='category')
                  .join(Category, Category.id == Product.category_id)
-                 .with_entities(Category.id, Category.name, func.count(Product.id))
-                 .group_by(Category.id, Category.name)
+                 .with_entities(Category.id, Category.name, Category.parent_id, func.count(Product.id))
+                 .group_by(Category.id, Category.name, Category.parent_id)
                  .order_by(func.count(Product.id).desc(), Category.name).all())
-        out['categories'] = [{'id': r[0], 'name': r[1], 'count': r[2]} for r in crows]
+        # Третий уровень («Низкотемпературные») без родителя непонятен —
+        # отдаём имя родителя, если сам родитель не раздел верхнего уровня.
+        parents = {c.id: (c.name, c.parent_id) for c in Category.query.filter(
+            Category.id.in_({r[2] for r in crows if r[2]})).all()} if crows else {}
+        out['categories'] = [{
+            'id': r[0], 'name': r[1], 'count': r[3],
+            'parent_name': parents[r[2]][0] if r[2] in parents and parents[r[2]][1] else None,
+        } for r in crows]
         cats = f.get('category_ids') or ([crows[0][0]] if len(crows) == 1 else [])
         if len(cats) == 1:
             out['characteristics'] = _char_facets(base_query.filter(Product.category_id == cats[0]), f)
