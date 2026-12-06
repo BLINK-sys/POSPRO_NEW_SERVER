@@ -940,10 +940,11 @@ def get_category_with_children_and_products(slug):
     base_query = Product.query.filter(Product.category_id == category.id)
     if not show_hidden:
         base_query = base_query.filter(Product.is_visible == True)
-    # Родительская категория без своих товаров (разделы нового дерева) —
-    # показываем товары всех вложенных категорий, фильтры считаются по ним же.
+    # Категория с подкатегориями показывает свои товары вместе с товарами
+    # всех вложенных (решение юзера 2026-12-07: иначе «Холодильное» с 4
+    # своими товарами выглядело почти пустым); фильтры считаются по ним же.
     includes_subcategories = False
-    if child_categories and not base_query.with_entities(Product.id).first():
+    if child_categories:
         from services.visibility import descendant_ids
         base_query = Product.query.filter(Product.category_id.in_(descendant_ids(category.id)))
         if not show_hidden:
